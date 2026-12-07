@@ -38,6 +38,9 @@ export function completionRequest(i: AttemptInput) {
     },
     body: {
       model,
+      ...(i.profile.reasoningEffort && i.profile.reasoningEffort !== 'default' ? {
+        reasoning_effort: i.profile.reasoningEffort === 'max' ? 'high' : i.profile.reasoningEffort
+      } : {}),
       ...(i.maxOutputTokens === undefined ? {} : {
         [base.hostname === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens']: i.maxOutputTokens
       }),

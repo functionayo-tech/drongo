@@ -1,6 +1,6 @@
-import { cliAdapter, meter, modelArgs, object, prompt, str } from './cli.js';
+import { cliAdapter, effortArgs, meter, modelArgs, object, prompt, str } from './cli.js';
 export const codex = cliAdapter('codex', 'codex', i => ({
-  args: ['exec', ...(i.sessionRef ? ['resume', i.sessionRef] : []), '--json', ...modelArgs(i), ...(i.outputSchema ? ['--output-schema', i.outputSchema] : []), '-'],
+  args: ['exec', ...(i.sessionRef ? ['resume', i.sessionRef] : []), '--json', ...modelArgs(i), ...effortArgs(i, 'codex'), ...(i.outputSchema ? ['--output-schema', i.outputSchema] : []), '-'],
   stdin: prompt(i)
 }), d => {
   if (d.type === 'thread.started') return [{

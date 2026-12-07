@@ -3,8 +3,10 @@ import type {
   AdapterKind,
   AgentProfile,
   CostTier,
+  DiscoveredTool,
   DoctorReport,
   DrongoConfig,
+  ReasoningEffort,
   RoleKind,
   SpecialtyTag,
 } from '@drongo/protocol';
@@ -31,6 +33,16 @@ interface TeamRosterViewProps {
 }
 
 const ALL_ROLES: RoleKind[] = ['commander', 'worker', 'verifier'];
+const ALL_EFFORTS: ReasoningEffort[] = ['default', 'low', 'medium', 'high', 'xhigh', 'max'];
+const MODEL_SUGGESTIONS: Record<AdapterKind, string[]> = {
+  codex: ['default', 'gpt-5.4', 'gpt-5.3-codex', 'o3'],
+  claude: ['default', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5'],
+  antigravity: ['default', 'gemini-3.1-pro', 'gemini-2.5-pro'],
+  gemini: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+  opencode: ['default', 'anthropic/claude-sonnet-4-6', 'openai/gpt-5.4'],
+  pi: ['default', 'anthropic/claude-sonnet-4-6', 'openai/gpt-5.4'],
+  'openai-http': ['deepseek-chat', 'deepseek-reasoner', 'gpt-5.4', 'qwen2.5-coder:32b'],
+};
 const ALL_SPECIALTIES: SpecialtyTag[] = [
   'backend',
   'frontend',
@@ -56,8 +68,66 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
   const [newName, setNewName] = useState('');
   const [newAdapter, setNewAdapter] = useState<AdapterKind>('openai-http');
   const [newModel, setNewModel] = useState('deepseek-chat');
+  const [newEffort, setNewEffort] = useState<ReasoningEffort>('default');
   const [newEndpoint, setNewEndpoint] = useState('http://127.0.0.1:8787/v1');
   const [newCostTier, setNewCostTier] = useState<CostTier>('low');
+  const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
+
+  const effortLabel = (effort: ReasoningEffort): string => {
+    switch (effort) {
+      case 'low': return t('effortLow');
+      case 'medium': return t('effortMedium');
+      case 'high': return t('effortHigh');
+      case 'xhigh': return t('effortXHigh');
+      case 'max': return t('effortMax');
+      default: return t('effortDefault');
+    }
+  };
+
+  const commitModel = (profile: AgentProfile) => {
+    const raw = modelDrafts[profile.id];
+    if (raw === undefined) return;
+    const nextModel = raw.trim() || 'default';
+    setModelDrafts((prev) => {
+      const next = { ...prev };
+      delete next[profile.id];
+      return next;
+    });
+    if (nextModel === profile.model) return;
+    const nextProfiles = config.profiles.map((p) =>
+      p.id === profile.id ? { ...p, model: nextModel } : p
+    );
+    void onSaveConfig({ ...config, profiles: nextProfiles });
+  };
+
+  const changeEffort = (profile: AgentProfile, effort: ReasoningEffort) => {
+    const nextEffort = effort === 'default' ? undefined : effort;
+    if (profile.reasoningEffort === nextEffort) return;
+    const nextProfiles = config.profiles.map((p) =>
+      p.id === profile.id ? { ...p, reasoningEffort: nextEffort } : p
+    );
+    void onSaveConfig({ ...config, profiles: nextProfiles });
+  };
+
+  const handleQuickAddRuntime = (tool: DiscoveredTool) => {
+    const baseId = tool.adapter;
+    const existingIds = new Set(config.profiles.map((p) => p.id));
+    const id = existingIds.has(baseId) ? `${baseId}-${Date.now().toString(36)}` : baseId;
+    const profile: AgentProfile = {
+      id,
+      name: tool.label,
+      adapter: tool.adapter,
+      model: 'default',
+      roles: [...ALL_ROLES],
+      specialties: [],
+      ...(tool.adapter === 'openai-http'
+        ? { endpoint: tool.executablePath }
+        : { command: tool.executablePath }),
+      costTier: tool.adapter === 'openai-http' ? 'low' : 'subscription',
+      enabled: true,
+    };
+    void onSaveConfig({ ...config, profiles: [...config.profiles, profile] });
+  };
 
   const copyCommand = async (id: string, cmd: string) => {
     try {
@@ -101,6 +171,7 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
       name: newName.trim(),
       adapter: newAdapter,
       model: newModel.trim(),
+      ...(newEffort !== 'default' ? { reasoningEffort: newEffort } : {}),
       endpoint: newAdapter === 'openai-http' ? newEndpoint.trim() : undefined,
       roles: ['worker'],
       specialties:
@@ -195,9 +266,19 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                         </button>
                       </div>
                     ) : (
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                        {tool.resolvedEntry || tool.executablePath || '—'}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                          {tool.resolvedEntry || tool.executablePath || '—'}
+                        </span>
+                        {tool.detected && !config.profiles.some((p) => p.adapter === tool.adapter) && (
+                          <button
+                            className="btn btn-xs"
+                            onClick={() => handleQuickAddRuntime(tool)}
+                          >
+                            <Plus size={11} /> {t('addRuntimeBtn')}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -246,6 +327,18 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
               )}
               <select
                 className="input"
+                value={newEffort}
+                onChange={(e) => setNewEffort(e.target.value as ReasoningEffort)}
+                aria-label={t('effortLabel')}
+              >
+                {ALL_EFFORTS.map((level) => (
+                  <option key={level} value={level}>
+                    {t('effortLabel')}: {effortLabel(level)}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="input"
                 value={newCostTier}
                 onChange={(e) => setNewCostTier(e.target.value as CostTier)}
               >
@@ -283,9 +376,71 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{profile.name}</div>
                     <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
                       {profile.adapter} · {profile.model}
+                      {profile.reasoningEffort && profile.reasoningEffort !== 'default'
+                        ? ` · ${profile.reasoningEffort}`
+                        : ''}
                     </div>
                   </div>
                   <span className="badge mono">{profile.costTier}</span>
+                </div>
+
+                {/* Model & Reasoning Effort */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 126px', gap: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 4 }}>
+                      {t('modelLabel')}
+                    </div>
+                    <input
+                      className="input mono"
+                      style={{ height: 28, fontSize: 12, padding: '0 8px', width: '100%' }}
+                      list={`drongo-models-${profile.id}`}
+                      value={modelDrafts[profile.id] ?? profile.model}
+                      placeholder="default"
+                      onChange={(e) =>
+                        setModelDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))
+                      }
+                      onBlur={() => commitModel(profile)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                        if (e.key === 'Escape') {
+                          setModelDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[profile.id];
+                            return next;
+                          });
+                        }
+                      }}
+                    />
+                    <datalist id={`drongo-models-${profile.id}`}>
+                      {MODEL_SUGGESTIONS[profile.adapter].map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 4 }}>
+                      {t('effortLabel')}
+                    </div>
+                    <select
+                      className="input"
+                      style={{ height: 28, fontSize: 12, padding: '0 6px', width: '100%' }}
+                      value={profile.reasoningEffort ?? 'default'}
+                      disabled={profile.adapter === 'gemini'}
+                      title={profile.adapter === 'gemini' ? t('effortUnsupported') : undefined}
+                      onChange={(e) =>
+                        changeEffort(profile, e.target.value as ReasoningEffort)
+                      }
+                    >
+                      {ALL_EFFORTS.map((level) => (
+                        <option key={level} value={level}>
+                          {effortLabel(level)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 {/* Roles */}

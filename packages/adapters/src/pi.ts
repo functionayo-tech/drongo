@@ -1,4 +1,4 @@
-import { cliAdapter, meter, modelArgs, number, object, prompt, str } from './cli.js';
+import { cliAdapter, effortArgs, meter, modelArgs, number, object, prompt, str } from './cli.js';
 function extractMessageText(msg: Record<string, unknown>): string | undefined {
   if (!Array.isArray(msg.content)) return str(msg.text);
   const parts = msg.content.map(object).filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text as string);
@@ -17,7 +17,7 @@ function extractPiUsage(raw: unknown, model?: unknown) {
   }, model);
 }
 export const pi = cliAdapter('pi', 'pi', i => ({
-  args: ['--mode', 'json', '-p', ...(i.sessionRef ? ['--session', i.sessionRef] : ['--no-session']), ...modelArgs(i), prompt(i)]
+  args: ['--mode', 'json', '-p', ...(i.sessionRef ? ['--session', i.sessionRef] : ['--no-session']), ...modelArgs(i), ...effortArgs(i, 'pi'), prompt(i)]
 }), d => {
   switch (d.type) {
     case 'session':

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterKind, AgentProfile, RoleKind, UsageRecord } from '@drongo/protocol';
-import { adapters, collectLiveQuotas, extractJsonObject, extractUnifiedDiff, runDoctor, verifyWithAdapter } from './index.js';
+import { adapters, collectLiveQuotas, completionRequest, extractJsonObject, extractUnifiedDiff, runDoctor, verifyWithAdapter } from './index.js';
 const profile = (adapter: AdapterKind): AgentProfile => ({
   id: 'test',
   name: 'test',
@@ -471,4 +471,22 @@ test('OpenCode and Pi adapters parse JSONL streams, usage and resilient verify o
 
   assert.deepEqual(extractJsonObject('Sure, here is the JSON:\n```json\n{"A":"PASS","B":"REJECT"}\n```'), { A: 'PASS', B: 'REJECT' });
   assert.match(extractUnifiedDiff('Here is the patch:\n```diff\n--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1 +1 @@\n-hello\n+welcome\n```'), /^--- a\/greeting\.txt/);
+});
+test('reasoningEffort maps to provider-specific CLI flags and HTTP body fields', () => {
+  const codexCmd = adapters.codex.buildCommand({ profile: { ...profile('codex'), model: 'gpt-5.4', reasoningEffort: 'high' }, cwd: '.', prompt: 'hi' });
+  assert.ok(codexCmd.args.includes('-c') && codexCmd.args.includes('model_reasoning_effort="high"'));
+  const claudeCmd = adapters.claude.buildCommand({ profile: { ...profile('claude'), reasoningEffort: 'xhigh' }, cwd: '.', prompt: 'hi' });
+  assert.ok(claudeCmd.args.includes('--effort') && claudeCmd.args.includes('max'));
+  const agyCmd = adapters.antigravity.buildCommand({ profile: { ...profile('antigravity'), reasoningEffort: 'xhigh' }, cwd: '.', prompt: 'hi' });
+  assert.ok(agyCmd.args.includes('--effort') && agyCmd.args.includes('xhigh'));
+  const ocCmd = adapters.opencode.buildCommand({ profile: { ...profile('opencode'), reasoningEffort: 'low' }, cwd: '.', prompt: 'hi' });
+  assert.ok(ocCmd.args.includes('--variant') && ocCmd.args.includes('low'));
+  const piCmd = adapters.pi.buildCommand({ profile: { ...profile('pi'), reasoningEffort: 'medium' }, cwd: '.', prompt: 'hi' });
+  assert.ok(piCmd.args.includes('--thinking') && piCmd.args.includes('medium'));
+  const geminiCmd = adapters.gemini.buildCommand({ profile: { ...profile('gemini'), reasoningEffort: 'high' }, cwd: '.', prompt: 'hi' });
+  assert.ok(!geminiCmd.args.includes('--effort') && !geminiCmd.args.includes('--thinking'));
+  const httpReq = completionRequest({ profile: { ...profile('openai-http'), endpoint: 'http://127.0.0.1:8787/v1', model: 'o3', reasoningEffort: 'high' }, cwd: '.', prompt: 'hi' });
+  assert.equal((httpReq.body as Record<string, unknown>).reasoning_effort, 'high');
+  const httpDefault = completionRequest({ profile: { ...profile('openai-http'), endpoint: 'http://127.0.0.1:8787/v1', model: 'o3', reasoningEffort: 'default' }, cwd: '.', prompt: 'hi' });
+  assert.equal((httpDefault.body as Record<string, unknown>).reasoning_effort, undefined);
 });

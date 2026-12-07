@@ -2,11 +2,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { DoctorReport, DrongoConfig, RoleKind } from '@drongo/protocol';
+import type { DoctorReport, DrongoConfig, ReasoningEffort, RoleKind } from '@drongo/protocol';
 import { adapters } from '@drongo/adapters';
 import { checkedPath, safeId } from '@drongo/runtime';
 export const roles: RoleKind[] = ['commander', 'worker', 'verifier'];
 export const specialties = ['backend', 'frontend', 'docs', 'tests', 'trivial', 'security', 'architecture'] as const;
+export const reasoningEfforts: ReasoningEffort[] = ['default', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const globalConfigDir = () => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'drongo');
 export function atomicWrite(path: string, value: string) {
   mkdirSync(dirname(path), {
@@ -68,6 +69,7 @@ export function validateConfig(c: DrongoConfig) {
         !Array.isArray(p.roles) || !p.roles.every(r => roles.includes(r)) ||
         !Array.isArray(p.specialties) || !p.specialties.every(s => specialties.includes(s)) ||
         !['subscription', 'free-local', 'low', 'medium', 'high'].includes(p.costTier) ||
+        (p.reasoningEffort !== undefined && !reasoningEfforts.includes(p.reasoningEffort)) ||
         [p.endpoint, p.command, p.credentialRef].some(v => v !== undefined && typeof v !== 'string')) {
       throw new Error('Invalid agent profile');
     }

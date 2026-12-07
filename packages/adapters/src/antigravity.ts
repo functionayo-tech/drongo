@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
-import { cliAdapter, meter, modelArgs, object, prompt, str } from './cli.js';
+import { cliAdapter, effortArgs, meter, modelArgs, object, prompt, str } from './cli.js';
 export const antigravity = cliAdapter('antigravity', 'agy', i => ({
-  args: ['--add-dir', resolve(i.cwd), '--output-format', 'stream-json', ...modelArgs(i), '-p', prompt(i)]
+  args: ['--add-dir', resolve(i.cwd), '--output-format', 'stream-json', ...modelArgs(i), ...effortArgs(i, 'antigravity'), '-p', prompt(i)]
 }), d => {
   const type = d.type ?? d.event;
   if (type === 'init') return [{

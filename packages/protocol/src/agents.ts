@@ -20,6 +20,8 @@ export type SpecialtyTag =
 
 export type CostTier = 'subscription' | 'free-local' | 'low' | 'medium' | 'high';
 
+export type ReasoningEffort = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 export type VerifyGrade = 'pass' | 'degraded' | 'fail' | 'unverified';
 
 export interface VerifyCheckItem {
@@ -46,6 +48,7 @@ export interface AgentProfile {
   name: string;
   adapter: AdapterKind;
   model: string;
+  reasoningEffort?: ReasoningEffort;
   endpoint?: string;
   command?: string;
   credentialRef?: string;

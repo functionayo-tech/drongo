@@ -32,6 +32,24 @@ export function meter(raw: unknown, model?: unknown): Meter | undefined {
 export function modelArgs(i: AttemptInput) {
   return i.profile.model && i.profile.model !== 'default' ? ['--model', i.profile.model] : [];
 }
+export function effortArgs(i: AttemptInput, kind: AdapterKind): string[] {
+  const effort = i.profile.reasoningEffort;
+  if (!effort || effort === 'default') return [];
+  switch (kind) {
+    case 'codex':
+      return ['-c', `model_reasoning_effort="${effort === 'max' ? 'xhigh' : effort}"`];
+    case 'claude':
+      return ['--effort', effort === 'xhigh' ? 'max' : effort];
+    case 'antigravity':
+      return ['--effort', effort];
+    case 'opencode':
+      return ['--variant', effort];
+    case 'pi':
+      return ['--thinking', effort];
+    default:
+      return [];
+  }
+}
 export function prompt(i: AttemptInput) {
   return [i.instructions, i.prompt].filter(Boolean).join('\n\n');
 }

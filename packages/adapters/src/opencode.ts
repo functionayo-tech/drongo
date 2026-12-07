@@ -1,6 +1,6 @@
-import { cliAdapter, meter, modelArgs, object, prompt, str } from './cli.js';
+import { cliAdapter, effortArgs, meter, modelArgs, object, prompt, str } from './cli.js';
 export const opencode = cliAdapter('opencode', 'opencode', i => ({
-  args: ['run', '--format', 'json', ...modelArgs(i), ...(i.sessionRef ? ['--session', i.sessionRef] : []), '--', prompt(i)]
+  args: ['run', '--format', 'json', ...modelArgs(i), ...effortArgs(i, 'opencode'), ...(i.sessionRef ? ['--session', i.sessionRef] : []), '--', prompt(i)]
 }), d => {
   const part = object(d.part);
   const sessionID = str(d.sessionID) ?? str(part.sessionID);
