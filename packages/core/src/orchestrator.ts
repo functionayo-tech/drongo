@@ -623,6 +623,15 @@ export class DrongoOrchestrator {
       this.store.put('steps', step);
       this.store.put('attempts', attempt);
     });
+    this.event(id, 'step.started', {
+      role,
+      kind,
+      profileId: profile.id,
+      profileName: profile.name,
+      adapter: profile.adapter,
+      model: profile.model,
+      revision: step.revision
+    }, attempt, 'host_observed');
     let result: AttemptResult;
     try {
       const exec = this.options.executor ?? (ctx.dryRun ? simulate : (i: StepInput) => adapters[i.profile.adapter].runAttempt(i));
@@ -699,6 +708,16 @@ export class DrongoOrchestrator {
         observedAt: finishedAt
       });
     });
+    if (attempt.outcome !== 'cancelled') {
+      this.event(id, result.ok ? 'step.finished' : 'error', {
+        role,
+        kind,
+        outcome: attempt.outcome,
+        adapter: profile.adapter,
+        model: profile.model,
+        summary: result.text.slice(0, 600)
+      }, attempt, 'host_observed');
+    }
     signal.throwIfAborted();
     return {
       profile,

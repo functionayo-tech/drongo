@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   countRuns,
   createGoldenReplayFixture,
+  type AgentEvent,
   type BootstrapResponse,
   type CompiledInstructionsManifest,
   type DiscoveredModels,
@@ -211,15 +212,67 @@ export default function App() {
     });
   };
 
-  // Subscribe to SSE updates for active run
+  // Subscribe to SSE updates for active run (stream events immediately + refresh snapshot on structural changes)
   useEffect(() => {
     if (!liveRunId) return;
     const runId = liveRunId;
-    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
-    es.onmessage = () => {
-      void studioApi.getRun(runId).then(updateRun).catch(() => {});
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const immediateRefresh = new Set([
+      'state.changed',
+      'step.started',
+      'step.finished',
+      'gate.finished',
+      'verdict.recorded',
+      'delivery.ready',
+      'message.final',
+      'error',
+    ]);
+    const scheduleRefresh = (immediate: boolean) => {
+      if (immediate) {
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+        }
+        void studioApi.getRun(runId).then(updateRun).catch(() => {});
+        return;
+      }
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void studioApi.getRun(runId).then(updateRun).catch(() => {});
+      }, 450);
     };
-    return () => es.close();
+
+    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    es.onmessage = (msg) => {
+      let incoming: AgentEvent | undefined;
+      try {
+        incoming = JSON.parse(msg.data) as AgentEvent;
+      } catch {
+        // fallback to snapshot refresh
+      }
+      if (incoming && incoming.runId === runId && typeof incoming.seq === 'number') {
+        const ev = incoming;
+        setData((prev) => {
+          if (!prev || prev.activeRun?.run.id !== runId) return prev;
+          if (prev.activeRun.events.some((e) => e.seq === ev.seq)) return prev;
+          return {
+            ...prev,
+            activeRun: {
+              ...prev.activeRun,
+              events: [...prev.activeRun.events, ev],
+            },
+          };
+        });
+        scheduleRefresh(immediateRefresh.has(ev.kind));
+      } else {
+        scheduleRefresh(true);
+      }
+    };
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      es.close();
+    };
   }, [liveRunId]);
 
   const handleRefreshModels = useCallback(async (force = false) => {

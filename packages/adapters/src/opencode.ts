@@ -17,6 +17,13 @@ export const opencode = cliAdapter('opencode', 'opencode', i => ({
         text
       }] : [];
     }
+    case 'reasoning': {
+      const thought = str(part.text) ?? str(d.text);
+      return thought ? [{
+        kind: 'thinking.delta',
+        text: thought
+      }] : [];
+    }
     case 'tool_use': {
       const state = object(part.state);
       return [{

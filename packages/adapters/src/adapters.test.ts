@@ -589,3 +589,25 @@ test('CLI adapters omit unsupported effort/variant flags detected via --help or 
   assert.equal(ocRes.ok, true, ocRes.text);
   assert.equal(ocRes.text, 'ok-without-variant');
 });
+test('adapters normalize thinking and reasoning blocks into thinking.delta events', () => {
+  assert.equal(
+    adapters.claude.parseEventLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Check auth edge cases' }] } }))[0]?.kind,
+    'thinking.delta'
+  );
+  assert.equal(
+    adapters.codex.parseEventLine(JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'Plan refactor' } }))[0]?.kind,
+    'thinking.delta'
+  );
+  assert.equal(
+    adapters.opencode.parseEventLine(JSON.stringify({ type: 'reasoning', part: { text: 'Inspect router' } }))[0]?.kind,
+    'thinking.delta'
+  );
+  assert.equal(
+    adapters.pi.parseEventLine(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'Tracing state' } }))[0]?.kind,
+    'thinking.delta'
+  );
+  assert.equal(
+    adapters.antigravity.parseEventLine(JSON.stringify({ type: 'step_update', step_update: { step_type: 'thinking', thinking: 'Review diff' } }))[0]?.kind,
+    'thinking.delta'
+  );
+});

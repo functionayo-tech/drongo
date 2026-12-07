@@ -368,3 +368,120 @@ test('App enters demo mode when bootstrap fails and skips /api/models on Team dr
   await flush();
   assert.deepEqual(modelRequests, [], 'Demo mode must skip /api/models');
 });
+
+test('App displays live thinking, tool calls, and errors inside the main chat thread', async (t) => {
+  const dom = installDomGlobals();
+  const originalFetch = globalThis.fetch;
+  const uncaughtErrors: unknown[] = [];
+
+  const fixture = createBootstrapFixture();
+  const now = '2026-12-07T11:00:00.000Z';
+  const activeRunId = 'run-live-1';
+  const stepId = 'step-work-1';
+  const runSummary = {
+    id: activeRunId,
+    ticketId: 'ticket-1',
+    title: 'Build login page',
+    intent: 'Build login page',
+    state: 'executing' as const,
+    baseSha: 'abc1234',
+    reworkRound: 0,
+    leaseEpoch: 1,
+    version: 2,
+    mandate: {
+      hash: 'h1',
+      goal: 'Build login page',
+      allowedPaths: ['**/*'],
+      forbiddenPaths: [],
+      criteria: [{ id: 'AC-1', description: 'Login form works', required: true }],
+      gateIds: ['test'],
+      maxReworkRounds: 2,
+    },
+    createdAt: now,
+    updatedAt: now,
+  };
+  fixture.runs = [runSummary];
+  fixture.activeRun = {
+    run: runSummary,
+    messages: [{ id: 'm1', runId: activeRunId, role: 'user', content: 'Build login page', createdAt: now }],
+    steps: [{
+      id: stepId,
+      runId: activeRunId,
+      logicalKey: 'work',
+      title: 'worker',
+      description: 'Build login page',
+      revision: 1,
+      kind: 'work',
+      deps: [],
+      role: 'worker',
+      assignedProfileId: 'codex',
+      assignedProfileName: 'codex',
+      assignedAdapter: 'codex',
+      assignedModel: 'gpt-6.2-astra',
+      state: 'running',
+      startedAt: now,
+    }],
+    attempts: [{
+      id: 'att-1',
+      runId: activeRunId,
+      stepId,
+      ordinal: 1,
+      profileId: 'codex',
+      adapter: 'codex',
+      model: 'gpt-6.2-astra',
+      leaseEpoch: 1,
+      outcome: 'running',
+      startedAt: now,
+    }],
+    verdicts: [],
+    history: { steps: [], attempts: [], verdicts: [] },
+    usageRecords: [],
+    events: [
+      { v: 1, seq: 1, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 1, source: 'agent_reported', kind: 'thinking.delta', observedAt: now, payload: { summary: 'Checking auth routes and form validation' } },
+      { v: 1, seq: 2, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 1, source: 'agent_reported', kind: 'tool.started', observedAt: now, payload: { detail: { name: 'Bash', input: { command: 'npm test' } } } },
+      { v: 1, seq: 3, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 1, source: 'host_observed', kind: 'error', observedAt: now, payload: { summary: 'TypeScript error in LoginForm.tsx' } },
+    ],
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === '/api/bootstrap') {
+      return new Response(JSON.stringify(fixture), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.startsWith('/api/runs/')) {
+      return new Response(JSON.stringify(fixture.activeRun), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  let root: Root | undefined;
+
+  t.after(async () => {
+    if (root) {
+      await act(async () => {
+        root!.unmount();
+      });
+    }
+    globalThis.fetch = originalFetch;
+    dom.cleanup();
+  });
+
+  await act(async () => {
+    root = createRoot(container, {
+      onUncaughtError(error) { uncaughtErrors.push(error); },
+      onCaughtError(error) { uncaughtErrors.push(error); },
+    });
+    root.render(React.createElement(App));
+  });
+  await flush();
+
+  assert.deepEqual(uncaughtErrors, []);
+  const thread = container.querySelector('.thread-scroll');
+  assert.ok(thread, 'Expected main chat thread');
+  const text = thread.textContent ?? '';
+  assert.match(text, /Checking auth routes and form validation/);
+  assert.match(text, /Bash · npm test/);
+  assert.match(text, /TypeScript error in LoginForm\.tsx/);
+});

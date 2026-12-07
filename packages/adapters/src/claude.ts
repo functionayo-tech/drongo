@@ -28,12 +28,22 @@ export const claude = cliAdapter('claude', 'claude', i => {
   if (Array.isArray(msg.content)) return msg.content.map(object).flatMap<AdapterEvent>(b => {
     if (b.type === 'tool_use') return [{ kind: 'tool.started', detail: b }];
     if (b.type === 'tool_result') return [{ kind: 'tool.finished', detail: b }];
+    if (b.type === 'thinking') {
+      const thought = str(b.thinking) ?? str(b.text);
+      return thought ? [{ kind: 'thinking.delta', text: thought }] : [];
+    }
     if (b.type === 'text' && typeof b.text === 'string') return [{ kind: 'message.delta', text: b.text, detail: b }];
     return [];
   });
-  if (d.type === 'stream_event') return [{
-    kind: 'message.delta',
-    text: str(object(object(d.event).delta).text)
-  }];
+  if (d.type === 'stream_event') {
+    const delta = object(object(d.event).delta);
+    if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+      return [{ kind: 'thinking.delta', text: delta.thinking }];
+    }
+    return [{
+      kind: 'message.delta',
+      text: str(delta.text)
+    }];
+  }
   return [];
 });

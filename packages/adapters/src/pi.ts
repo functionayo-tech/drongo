@@ -34,6 +34,10 @@ export const pi = cliAdapter('pi', 'pi', i => ({
         kind: 'message.delta',
         text: ev.delta
       }];
+      if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') return [{
+        kind: 'thinking.delta',
+        text: ev.delta
+      }];
       if (ev.type === 'toolcall_start') return [{
         kind: 'tool.started',
         detail: ev

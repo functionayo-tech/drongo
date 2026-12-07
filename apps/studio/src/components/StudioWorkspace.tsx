@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
+import { LiveProcessCard } from './LiveProcessCard';
 import { WorkflowGraph } from './WorkflowGraph';
 
 interface StudioWorkspaceProps {
@@ -376,6 +377,17 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   )}
                 </div>
               ))
+            )}
+
+            {activeRun && (
+              <LiveProcessCard
+                activeRun={activeRun}
+                onSelectStep={(stepId) => {
+                  setSelectedStepId(stepId);
+                  setAuxTab('flow');
+                }}
+                t={t}
+              />
             )}
 
             {failedRun && (

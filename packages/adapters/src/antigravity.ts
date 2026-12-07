@@ -14,6 +14,10 @@ export const antigravity = cliAdapter('antigravity', 'agy', i => ({
       kind: step.state === 'DONE' ? 'tool.finished' : 'tool.started',
       detail: step
     }];
+    if (step.step_type === 'thinking' || typeof step.thinking === 'string') {
+      const thought = str(step.thinking) ?? str(step.text_delta) ?? str(step.text);
+      return thought ? [{ kind: 'thinking.delta', text: thought, detail: step }] : [];
+    }
     return [{
       kind: 'message.delta',
       text: str(step.text_delta ?? step.text ?? d.text ?? d.content),

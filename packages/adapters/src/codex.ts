@@ -23,6 +23,10 @@ export const codex = cliAdapter('codex', 'codex', i => ({
       kind: done ? 'message.final' : 'message.delta',
       text: str(item.text)
     }];
+    if (item.type === 'reasoning') {
+      const thought = str(item.text) ?? str(item.summary);
+      return thought ? [{ kind: 'thinking.delta', text: thought }] : [];
+    }
     return [{
       kind: done ? 'tool.finished' : 'tool.started',
       detail: item

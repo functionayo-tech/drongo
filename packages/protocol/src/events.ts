@@ -2,7 +2,10 @@ export type EventSource = 'host_observed' | 'agent_reported';
 
 export type AgentEventKind =
   | 'state.changed'
+  | 'step.started'
+  | 'step.finished'
   | 'session.started'
+  | 'thinking.delta'
   | 'message.delta'
   | 'message.final'
   | 'tool.started'
