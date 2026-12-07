@@ -67,6 +67,15 @@ export function parsePiModels(stdout: string): ModelOption[] {
 
 export function parseGeminiModels(stdout: string): ModelOption[] {
   const out: ModelOption[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const m = rawLine.match(/^([a-z0-9][a-z0-9._-]*)\s+\(([^)]+)\)\s*$/i);
+    if (m?.[1]) {
+      const id = m[1].trim();
+      const label = m[2].trim();
+      out.push({ id, ...(label && label !== id ? { label } : {}), source: 'gemini-cli' });
+    }
+  }
+  if (out.length > 0) return out;
   const matches = stdout.match(/\bgemini-[a-z0-9._-]+\b/gi) ?? [];
   for (const id of matches) {
     out.push({ id, source: 'gemini-cli' });
@@ -170,7 +179,7 @@ async function fetchHttpModels(baseUrl: string, source: string, timeoutMs = 1200
   }
 }
 
-async function runCliModelProbe(binary: string, args: string[], timeoutMs = 4000): Promise<string> {
+async function runCliModelProbe(binary: string, args: string[], timeoutMs = 12000): Promise<string> {
   try {
     const command = fallbackBinary(binary) ?? binary;
     const res = await runManagedProcess({ command, args, timeoutMs });
@@ -193,16 +202,16 @@ export async function discoverModels(options: DiscoverModelsOptions = {}): Promi
   ].filter((u): u is string => !!u && /^https?:\/\//i.test(u)))];
 
   const [agyOut, ocOut, piOut, gemOut, magpieModels, ...otherHttpLists] = await Promise.all([
-    options.skipCli ? Promise.resolve('') : runCliModelProbe('agy', ['models']),
-    options.skipCli ? Promise.resolve('') : runCliModelProbe('opencode', ['models']),
-    options.skipCli ? Promise.resolve('') : runCliModelProbe('pi', ['--list-models']),
-    options.skipCli ? Promise.resolve('') : runCliModelProbe('gemini', ['--list-models'], 3000),
-    options.skipNetwork ? Promise.resolve([]) : fetchHttpModels(magpieBase, 'magpie-gateway', 800),
+    options.skipCli ? Promise.resolve('') : runCliModelProbe('agy', ['models'], 12000),
+    options.skipCli ? Promise.resolve('') : runCliModelProbe('opencode', ['models'], 12000),
+    options.skipCli ? Promise.resolve('') : runCliModelProbe('pi', ['--list-models'], 12000),
+    options.skipCli ? Promise.resolve('') : runCliModelProbe('gemini', ['--list-models'], 12000),
+    options.skipNetwork ? Promise.resolve([]) : fetchHttpModels(magpieBase, 'magpie-gateway', 1200),
     ...(options.skipNetwork
       ? []
       : httpBases
           .filter(u => u !== magpieBase)
-          .map(u => fetchHttpModels(u, u.includes('11434') ? 'ollama' : 'http-endpoint', 800))),
+          .map(u => fetchHttpModels(u, u.includes('11434') ? 'ollama' : 'http-endpoint', 1200))),
   ]);
 
   const codexLocal = readCodexLocalModels(codexHome);
@@ -215,11 +224,14 @@ export async function discoverModels(options: DiscoverModelsOptions = {}): Promi
     codex: dedupeModels([...codexLocal, ...magpieModels.filter(m => /gpt|o3|o4|codex/i.test(m.id))]),
     claude: dedupeModels([...claudeLocal, ...magpieClaude, ...magpieModels]),
     antigravity: dedupeModels(parseAgyModels(agyOut)),
-    gemini: dedupeModels([
-      ...gemParsed,
-      { id: 'gemini-2.5-pro', source: 'builtin' },
-      { id: 'gemini-2.5-flash', source: 'builtin' },
-    ]),
+    gemini: dedupeModels(
+      gemParsed.length > 0
+        ? gemParsed
+        : [
+            { id: 'auto', label: 'Auto', source: 'builtin' },
+            { id: 'gemini-2.5-pro', source: 'builtin' },
+          ]
+    ),
     opencode: dedupeModels([...parseOpenCodeModels(ocOut), ...magpieModels]),
     pi: dedupeModels([...parsePiModels(piOut), ...magpieModels]),
     'openai-http': dedupeModels(allHttp),

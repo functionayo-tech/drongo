@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterKind, AgentProfile, RoleKind, UsageRecord } from '@drongo/protocol';
-import { adapters, collectLiveQuotas, completionRequest, discoverModels, extractJsonObject, extractUnifiedDiff, parseAgyModels, parseCodexModelsCache, parseOpenAiModelsPayload, parseOpenCodeModels, parsePiModels, runDoctor, verifyWithAdapter } from './index.js';
+import { adapters, collectLiveQuotas, completionRequest, discoverModels, extractJsonObject, extractUnifiedDiff, parseAgyModels, parseCodexModelsCache, parseGeminiModels, parseOpenAiModelsPayload, parseOpenCodeModels, parsePiModels, runDoctor, verifyWithAdapter } from './index.js';
 const profile = (adapter: AdapterKind): AgentProfile => ({
   id: 'test',
   name: 'test',
@@ -494,6 +494,10 @@ test('discoverModels parses CLI outputs, local caches, and mock Magpie /v1/model
   assert.deepEqual(
     parseAgyModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n').map(m => m.id),
     ['gemini-4-neon-high', 'claude-opus-5-5-high']
+  );
+  assert.deepEqual(
+    parseGeminiModels('Available Gemini Models:\n\nauto (Auto)\n  Description: best model\n\ngemini-2.5-pro (gemini-2.5-pro)\n\ngemini-3.5-flash (gemini-3.5-flash)\n\ngemini-3.1-flash-lite (gemini-3.1-flash-lite)\n').map(m => m.id),
+    ['auto', 'gemini-2.5-pro', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']
   );
   assert.deepEqual(
     parseOpenCodeModels('moonshot/kimi-k3\nanthropic/claude-sonnet-4-6\nnot a model line\n').map(m => m.id),

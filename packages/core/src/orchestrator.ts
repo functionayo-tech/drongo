@@ -952,7 +952,7 @@ export class DrongoOrchestrator {
     return this.collecting;
   }
   async discoverModels(force = false): Promise<DiscoveredModels> {
-    if (!force && this.modelCache && Date.now() - this.modelsUpdated < 60_000) return this.modelCache;
+    if (!force && this.modelCache && Date.now() - this.modelsUpdated < 300_000) return this.modelCache;
     if (this.collectingModels) return this.collectingModels;
     const endpoints = this.config.profiles.map(p => p.endpoint).filter((e): e is string => !!e);
     this.collectingModels = probeModels({ endpoints })
