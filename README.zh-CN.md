@@ -8,12 +8,17 @@
 
 *内部极强，对外极简。把复杂的多模型调度、分支隔离与质量把关，收敛成一个安静好用的本地桌面应用。*
 
+[![Release](https://img.shields.io/github/v/release/functionayo-tech/drongo?style=flat-square&color=111113)](https://github.com/functionayo-tech/drongo/releases/latest)
 [![Node >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555?style=flat-square)](#桌面应用打包)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555?style=flat-square)](https://github.com/functionayo-tech/drongo/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[English](README.md) · **简体中文** · [架构设计](docs/ARCHITECTURE.md) · [Agent CLI 与 MCP 文档](docs/AGENT_CLI.md)
+[English](README.md) · **简体中文** · [下载安装包](https://github.com/functionayo-tech/drongo/releases/latest) · [架构设计](docs/ARCHITECTURE.md) · [Agent CLI 与 MCP 文档](docs/AGENT_CLI.md)
+
+<br />
+
+<img src="docs/preview-macos.jpg" alt="Drongo macOS 桌面工作台预览" width="100%" />
 
 </div>
 

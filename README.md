@@ -8,12 +8,17 @@
 
 *Complex orchestration inside. Effortless desktop workspace outside.*
 
+[![Release](https://img.shields.io/github/v/release/functionayo-tech/drongo?style=flat-square&color=111113)](https://github.com/functionayo-tech/drongo/releases/latest)
 [![Node >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555?style=flat-square)](#desktop-app)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555?style=flat-square)](https://github.com/functionayo-tech/drongo/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**English** · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Agent CLI & MCP](docs/AGENT_CLI.md)
+**English** · [简体中文](README.zh-CN.md) · [Downloads](https://github.com/functionayo-tech/drongo/releases/latest) · [Architecture](docs/ARCHITECTURE.md) · [Agent CLI & MCP](docs/AGENT_CLI.md)
+
+<br />
+
+<img src="docs/preview-macos.jpg" alt="Drongo Desktop Workspace on macOS" width="100%" />
 
 </div>
 
