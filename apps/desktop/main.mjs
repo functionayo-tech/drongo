@@ -103,7 +103,7 @@ const cliMod = useBundled
   ? await import(pathToFileURL(join(bundledRoot, 'node_modules/drongo/dist/index.js')).href)
   : await import('drongo');
 
-const { DrongoOrchestrator, ProjectRegistry } = coreMod;
+const { DrongoOrchestrator, ProjectRegistry, readUiPreferences } = coreMod;
 const { startServer } = cliMod;
 
 let mainWindow = null;
@@ -208,7 +208,11 @@ async function ensureEngine() {
     projectDir = existing ? existing.rootPath : app.isPackaged ? app.getPath('home') : process.cwd();
   }
   orchestrator = await DrongoOrchestrator.open(projectDir);
-  serverHandle = await startServer(orchestrator, 0);
+  try {
+    serverHandle = await startServer(orchestrator, 43180);
+  } catch {
+    serverHandle = await startServer(orchestrator, 0);
+  }
   engineUrl = serverHandle.url;
   return engineUrl;
 }
@@ -217,6 +221,9 @@ async function createWindow() {
   const url = await ensureEngine();
   const isWin = process.platform === 'win32';
   const isMac = process.platform === 'darwin';
+  const savedPrefs = readUiPreferences();
+  const isLight = savedPrefs.theme === 'light';
+  nativeTheme.themeSource = isLight ? 'light' : 'dark';
 
   mainWindow = new BrowserWindow({
     width: 1380,
@@ -224,14 +231,14 @@ async function createWindow() {
     minWidth: 960,
     minHeight: 640,
     title: 'Drongo',
-    backgroundColor: '#09090b',
+    backgroundColor: isLight ? '#ffffff' : '#09090b',
     titleBarStyle: isWin ? 'hidden' : isMac ? 'hiddenInset' : 'default',
     ...(isMac ? { trafficLightPosition: { x: 14, y: 17 } } : {}),
     ...(isWin
       ? {
           titleBarOverlay: {
-            color: '#09090b',
-            symbolColor: '#f4f4f5',
+            color: isLight ? '#ffffff' : '#09090b',
+            symbolColor: isLight ? '#111113' : '#f4f4f5',
             height: 49,
           },
         }

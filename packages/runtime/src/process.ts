@@ -6,6 +6,7 @@ export interface Invocation {
   command: string;
   args: string[];
   shell: false;
+  envOverlay?: Record<string, string>;
 }
 export interface ProcessOptions {
   command: string;
@@ -17,6 +18,24 @@ export interface ProcessOptions {
   signal?: AbortSignal;
   onStdout?: (line: string) => void;
   onStderr?: (line: string) => void;
+}
+function resolveNodeForShim(shimDir: string, pathEnv: string): { command: string; envOverlay?: Record<string, string> } {
+  const candidates = [
+    join(shimDir, 'node.exe'),
+    ...pathEnv.split(delimiter).filter(Boolean).map(dir => join(dir.replace(/^"|"$/g, ''), 'node.exe')),
+    join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
+        return { command: candidate };
+      }
+    } catch { /* ignore */ }
+  }
+  return {
+    command: process.execPath,
+    ...(process.versions.electron ? { envOverlay: { ELECTRON_RUN_AS_NODE: '1' } } : {}),
+  };
 }
 export function resolveCommandInvocation(command: string, args: string[] = [], env = process.env, cwd = process.cwd()): Invocation {
   const invocation = {
@@ -68,11 +87,12 @@ export function resolveCommandInvocation(command: string, args: string[] = [], e
       for (const match of entries) {
         const entry = resolve(dirname(file), match[1]);
         if (entry.endsWith('npm-prefix.js') || !existsSync(entry)) continue;
-        const localNode = join(dirname(file), 'node.exe');
+        const nodeTarget = resolveNodeForShim(dirname(file), path);
         return {
-          command: existsSync(localNode) ? localNode : process.execPath,
+          command: nodeTarget.command,
           args: [entry, ...args],
-          shell: false
+          shell: false,
+          ...(nodeTarget.envOverlay ? { envOverlay: nodeTarget.envOverlay } : {})
         };
       }
     }
@@ -90,9 +110,10 @@ export async function runManagedProcess(options: ProcessOptions) {
   const invocation = resolveCommandInvocation(options.command, options.args, env, cwd);
   const started = Date.now();
   const win = process.platform === 'win32';
+  const spawnEnv = invocation.envOverlay ? { ...(env ?? process.env), ...invocation.envOverlay } : env;
   const child = spawn(invocation.command, invocation.args, {
     cwd,
-    env,
+    env: spawnEnv,
     shell: false,
     windowsHide: true,
     detached: !win,

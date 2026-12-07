@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { DoctorReport, DrongoConfig, ReasoningEffort, RoleKind } from '@drongo/protocol';
+import type { DoctorReport, DrongoConfig, ReasoningEffort, RoleKind, UiPreferences } from '@drongo/protocol';
 import { adapters } from '@drongo/adapters';
 import { checkedPath, safeId } from '@drongo/runtime';
 export const roles: RoleKind[] = ['commander', 'worker', 'verifier'];
@@ -90,4 +90,31 @@ export function loadConfig(root: string, doctor: DoctorReport) {
 export function saveConfig(root: string, config: DrongoConfig) {
   atomicWrite(checkedPath(root, '.drongo/config.json'), JSON.stringify(validateConfig(config), null, 2) + '\n');
   return config;
+}
+export function readUiPreferences(globalDir = globalConfigDir()): UiPreferences {
+  const file = join(globalDir, 'ui-prefs.json');
+  if (!existsSync(file)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: UiPreferences = {};
+    if (raw.theme === 'dark' || raw.theme === 'light') out.theme = raw.theme;
+    if (raw.locale === 'en' || raw.locale === 'zh') out.locale = raw.locale;
+    if (['hidden', 'header', 'sidebar', 'inspector'].includes(raw.usagePlacement)) out.usagePlacement = raw.usagePlacement;
+    if (typeof raw.showContextStrip === 'boolean') out.showContextStrip = raw.showContextStrip;
+    return out;
+  } catch {
+    return {};
+  }
+}
+export function saveUiPreferences(patch: UiPreferences, globalDir = globalConfigDir()): UiPreferences {
+  const next: UiPreferences = { ...readUiPreferences(globalDir) };
+  if (patch.theme === 'dark' || patch.theme === 'light') next.theme = patch.theme;
+  if (patch.locale === 'en' || patch.locale === 'zh') next.locale = patch.locale;
+  if (patch.usagePlacement && ['hidden', 'header', 'sidebar', 'inspector'].includes(patch.usagePlacement)) {
+    next.usagePlacement = patch.usagePlacement;
+  }
+  if (typeof patch.showContextStrip === 'boolean') next.showContextStrip = patch.showContextStrip;
+  atomicWrite(join(globalDir, 'ui-prefs.json'), JSON.stringify(next, null, 2) + '\n');
+  return next;
 }

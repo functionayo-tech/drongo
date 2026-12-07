@@ -58,6 +58,13 @@ export interface ArchiveRunRequest {
   archived: boolean;
 }
 
+export interface UiPreferences {
+  theme?: 'dark' | 'light';
+  locale?: 'en' | 'zh';
+  usagePlacement?: 'hidden' | 'header' | 'sidebar' | 'inspector';
+  showContextStrip?: boolean;
+}
+
 export interface BootstrapResponse {
   projectId: string;
   projectRoot: string;
@@ -70,6 +77,7 @@ export interface BootstrapResponse {
   usageSummary: UsageSummary;
   quotas: QuotaWindow[];
   instructionsTree: InstructionTreeNode[];
+  preferences?: UiPreferences;
   csrfToken: string;
 }
 

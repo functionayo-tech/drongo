@@ -4,9 +4,9 @@ import { readFile, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkedPath } from '@drongo/runtime';
-import { DrongoOrchestrator, ProjectRegistry, Store } from '@drongo/core';
+import { DrongoOrchestrator, ProjectRegistry, readUiPreferences, saveUiPreferences, Store } from '@drongo/core';
 import { countRuns } from '@drongo/protocol';
-import type { AgentEvent, ArchiveRunRequest, BootstrapResponse, EditPromptRequest, InstructionScope, RegisterProjectRequest, RenameProjectRequest, RoleKind } from '@drongo/protocol';
+import type { AgentEvent, ArchiveRunRequest, BootstrapResponse, EditPromptRequest, InstructionScope, RegisterProjectRequest, RenameProjectRequest, RoleKind, UiPreferences } from '@drongo/protocol';
 
 const studio = process.env.DRONGO_STUDIO_DIR || fileURLToPath(new URL('../../studio/dist/', import.meta.url));
 const types: Record<string, string> = {
@@ -99,6 +99,7 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
     return {
       ...base,
       projectId,
+      preferences: readUiPreferences(initial.options.globalDir),
       csrfToken: sharedCsrf,
       projects: registry.toSummaries(projectId, (pid, rootPath) => {
         const inst = pool.get(pid);
@@ -127,6 +128,8 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
         value = { ok: true };
       } else if (path === '/api/bootstrap' && method === 'GET') {
         value = await buildBootstrap();
+      } else if (path === '/api/preferences' && method === 'PUT') {
+        value = saveUiPreferences((await json(req)) as UiPreferences, initial.options.globalDir);
       } else if (path === '/api/models' && method === 'GET') {
         value = await o.discoverModels(url.searchParams.get('refresh') === '1');
       } else if (path === '/api/quotas/refresh' && method === 'POST') {

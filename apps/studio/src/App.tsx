@@ -110,6 +110,8 @@ export default function App() {
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prefsHydratedRef = useRef(false);
+  const lastSavedPrefsRef = useRef<string>('');
   const [models, setModels] = useState<DiscoveredModels | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
 
@@ -142,6 +144,15 @@ export default function App() {
       localStorage.setItem('drongo.contextStrip', showContextStrip ? 'on' : 'off');
     } catch {}
   }, [showContextStrip]);
+
+  useEffect(() => {
+    if (!prefsHydratedRef.current || demoMode) return;
+    const payload = { theme, locale, usagePlacement, showContextStrip };
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastSavedPrefsRef.current) return;
+    lastSavedPrefsRef.current = serialized;
+    void studioApi.savePreferences(payload).catch(() => {});
+  }, [theme, locale, usagePlacement, showContextStrip, demoMode]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -190,6 +201,22 @@ export default function App() {
       .then((res) => {
         if (!active) return;
         setCsrfToken(res.csrfToken);
+        const p = res.preferences;
+        const resolvedTheme = p?.theme ?? theme;
+        const resolvedLocale = p?.locale ?? locale;
+        const resolvedPlacement = p?.usagePlacement ?? usagePlacement;
+        const resolvedStrip = p?.showContextStrip ?? showContextStrip;
+        lastSavedPrefsRef.current = JSON.stringify({
+          theme: resolvedTheme,
+          locale: resolvedLocale,
+          usagePlacement: resolvedPlacement,
+          showContextStrip: resolvedStrip,
+        });
+        if (p?.theme) setTheme(p.theme);
+        if (p?.locale) setLocale(p.locale);
+        if (p?.usagePlacement) setUsagePlacement(p.usagePlacement);
+        if (typeof p?.showContextStrip === 'boolean') setShowContextStrip(p.showContextStrip);
+        prefsHydratedRef.current = true;
         setData(res);
         setDemoMode(false);
       })

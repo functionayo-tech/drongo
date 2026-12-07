@@ -63,6 +63,25 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
     'content-type': 'application/json'
   };
   assert.equal((await get('/api/quotas/refresh', { method: 'POST' })).status, 403);
+  assert.equal((await get('/api/preferences', { method: 'PUT', body: JSON.stringify({ theme: 'light' }) })).status, 403);
+  const savedPrefsRes = await get('/api/preferences', {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ theme: 'light', locale: 'zh', usagePlacement: 'header', showContextStrip: true })
+  });
+  assert.equal(savedPrefsRes.status, 200);
+  assert.deepEqual(await savedPrefsRes.json(), {
+    theme: 'light',
+    locale: 'zh',
+    usagePlacement: 'header',
+    showContextStrip: true
+  });
+  assert.deepEqual(((await (await get('/api/bootstrap')).json()) as BootstrapResponse).preferences, {
+    theme: 'light',
+    locale: 'zh',
+    usagePlacement: 'header',
+    showContextStrip: true
+  });
   mkdirSync(join(root, 'sessions'));
   writeFileSync(join(root, 'sessions', 'new.jsonl'), JSON.stringify({ payload: { type: 'token_count',
     rate_limits: { primary: { used_percent: 23, resets_at: Date.now() / 1000 + 600 } }

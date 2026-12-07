@@ -27,15 +27,35 @@ test('npm shims resolve their JavaScript entry with shell disabled', {
     recursive: true,
     force: true
   }));
+  const nodeDir = mkdtempSync(join(tmpdir(), 'drongo-node-'));
+  t.after(() => rmSync(nodeDir, {
+    recursive: true,
+    force: true
+  }));
+  const mockNode = join(nodeDir, 'node.exe');
+  writeFileSync(mockNode, '');
   writeFileSync(join(dir, 'entry.js'), '');
   for (const [file, script] of [['agent.cmd', '@"%dp0%\\node.exe" "%dp0%\\entry.js" %*'], ['agent.ps1', '& node "$basedir/entry.js" $args']]) {
     writeFileSync(join(dir, file), script);
-    assert.deepEqual(resolveCommandInvocation(join(dir, file), ['x']), {
-      command: process.execPath,
+    // Prefers system node.exe from PATH instead of process.execPath (critical when running inside Electron Drongo.exe).
+    assert.deepEqual(resolveCommandInvocation(join(dir, file), ['x'], {
+      PATH: nodeDir
+    }), {
+      command: mockNode,
       args: [join(dir, 'entry.js'), 'x'],
       shell: false
     });
+    const fallback = resolveCommandInvocation(join(dir, file), ['x']);
+    assert.equal(fallback.shell, false);
+    assert.deepEqual(fallback.args, [join(dir, 'entry.js'), 'x']);
+    assert.match(fallback.command, /node\.exe$/i);
   }
+  // Prefers side-by-side node.exe in the shim directory before PATH.
+  const localNode = join(dir, 'node.exe');
+  writeFileSync(localNode, '');
+  assert.equal(resolveCommandInvocation(join(dir, 'agent.ps1'), ['x'], {
+    PATH: nodeDir
+  }).command, localNode);
   writeFileSync(join(dir, 'agent.exe'), '');
   assert.equal(resolveCommandInvocation('agent', [], {
     PATH: dir

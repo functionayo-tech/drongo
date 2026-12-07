@@ -12,6 +12,7 @@ import type {
   RoleKind,
   RunDetailSnapshot,
   SaveInstructionRequest,
+  UiPreferences,
   VerifyAgentRequest,
   VerifyAgentResponse,
 } from '@drongo/protocol';
@@ -43,6 +44,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const studioApi = {
   bootstrap: () => request<BootstrapResponse>('/api/bootstrap'),
+  savePreferences: (prefs: UiPreferences) =>
+    request<UiPreferences>('/api/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    }),
   getModels: (refresh = false) =>
     request<DiscoveredModels>(refresh ? '/api/models?refresh=1' : '/api/models'),
   registerProject: (body: RegisterProjectRequest) =>
