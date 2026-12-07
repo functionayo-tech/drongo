@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { request } from 'node:http';
 import type { BootstrapResponse, InstructionFileResponse, PreviewInstructionsResponse, QuotaWindow, RunDetailSnapshot, VerifyAgentResponse } from '@drongo/protocol';
-import { DrongoOrchestrator } from '@drongo/core';
+import { DrongoOrchestrator, ProjectRegistry, Store } from '@drongo/core';
 import { startServer } from './server.js';
 test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   const root = mkdtempSync(join(tmpdir(), 'drongo-api-'));
@@ -95,6 +95,7 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   assert.equal(((await verify.json()) as VerifyAgentResponse).report.grade, 'degraded');
   assert.match(await (await get('/nested/studio')).text(), /<html/i);
   assert.equal((await get('/api/missing')).status, 404);
+  assert.equal((await get('/api/runs/missing')).status, 404);
   const created = (await (await get('/api/runs', {
     method: 'POST',
     headers,
@@ -211,6 +212,53 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   assert.equal(removed.projectId, boot.projectId);
 });
 
+test('cold bootstrap reads unloaded project counts without opening an orchestrator or creating database files', async t => {
+  const requestServer = fetch;
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+  const root = mkdtempSync(join(tmpdir(), 'drongo-cold-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const a = join(root, 'A'), b = join(root, 'B'), empty = join(root, 'Empty'), corrupt = join(root, 'Corrupt');
+  for (const dir of [a, b, empty, corrupt]) mkdirSync(dir);
+  const globalDir = join(root, 'config');
+  const options = { globalDir, doctor: { platform: 'test', nodeVersion: process.version, sqliteReady: true,
+    checkedAt: 'now', tools: [], warnings: [] }, quotaProbe: { skipOpenUsage: true } };
+  const registry = new ProjectRegistry(globalDir);
+  const entry = registry.register(a);
+  registry.register(empty);
+  registry.register(corrupt);
+  mkdirSync(join(corrupt, '.drongo/runtime'), { recursive: true });
+  writeFileSync(join(corrupt, '.drongo/runtime/drongo.sqlite'), 'broken database');
+  {
+    await using first = await DrongoOrchestrator.open(a, options);
+    assert.equal((await first.dispatch({ intent: 'Pending', dryRun: true })).run.state, 'awaiting_approval');
+    assert.equal((await first.dispatch({ intent: 'Done', autoApprove: true, dryRun: true })).run.state, 'succeeded');
+    assert.deepEqual(Store.readRunCounts(a), { taskCount: 2, activeRunCount: 1 }); // committed WAL
+  }
+  const runtime = join(a, '.drongo/runtime');
+  const db = join(runtime, 'drongo.sqlite');
+  const bytes = readFileSync(db);
+  const files = readdirSync(runtime);
+  await using current = await DrongoOrchestrator.open(b, options);
+  const open = t.mock.method(DrongoOrchestrator, 'open');
+  const server = await startServer(current, 0);
+  try {
+    const bootstrap = await (await requestServer(server.url + '/api/bootstrap')).json() as BootstrapResponse;
+    const counts = (s: BootstrapResponse) => Object.fromEntries(s.projects.map(p => [p.name, [p.taskCount, p.activeRunCount]]));
+    assert.deepEqual(counts(bootstrap), { A: [2, 1], B: [0, 0], Empty: [0, 0], Corrupt: [null, null] });
+    assert.deepEqual(Store.readRunCounts(join(root, 'missing')), { taskCount: null, activeRunCount: null });
+    assert.equal(open.mock.callCount(), 0);
+    assert.deepEqual(readdirSync(runtime), files);
+    assert.deepEqual(readFileSync(db), bytes);
+    assert.equal(existsSync(join(empty, '.drongo')), false);
+    const activated = await (await requestServer(server.url + '/api/projects/' + entry.id + '/activate', {
+      method: 'POST', headers: { 'x-drongo-csrf': bootstrap.csrfToken }
+    })).json() as BootstrapResponse;
+    assert.equal(activated.projectId, entry.id);
+    assert.deepEqual(counts(activated), counts(bootstrap));
+    assert.equal(open.mock.callCount(), 1);
+  } finally { await server.close(); }
+});
+
 test('agent CLI commands and stdio MCP use project configuration and clean JSON stdout', t => {
   const cwd = mkdtempSync(join(tmpdir(), 'drongo-agent-cli-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -222,7 +270,7 @@ test('agent CLI commands and stdio MCP use project configuration and clean JSON 
       specialties: ['backend'], costTier: 'subscription', enabled: true }]
   }));
   const bin = fileURLToPath(new URL('./bin.js', import.meta.url));
-  const env = { ...process.env, XDG_CONFIG_HOME: cwd, DRONGO_MAGPIE_URL: '', MAGPIE_URL: '' };
+  const env = { ...process.env, HOME: cwd, USERPROFILE: cwd, XDG_CONFIG_HOME: cwd, DRONGO_MAGPIE_URL: 'disabled:' };
   function cli(args: string[], input = '', status = 0) {
     const p = spawnSync(process.execPath, [bin, ...args], { cwd, env, input, encoding: 'utf8', timeout: 30000, windowsHide: true });
     assert.ifError(p.error);
@@ -258,8 +306,10 @@ test('agent CLI commands and stdio MCP use project configuration and clean JSON 
   ].join('\n') + '\n');
   assert.deepEqual(replies.map(r => r.id), [1,2,3,4,5]);
   assert.equal(replies[0].result.protocolVersion, '2025-03-26');
+  assert.equal(replies[0].result.serverInfo.version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   assert.deepEqual(replies[1].result.tools.map((t: {name: string}) => t.name).sort(), ['drongo_delegate','drongo_dispatch','drongo_quotas','drongo_roster','drongo_verify']);
   assert.deepEqual(JSON.parse(replies[2].result.content[0].text), roster);
+  assert.equal(replies[2].result.isError, false);
   assert.deepEqual(replies[3].result, {});
   assert.equal(replies[4].error.code, -32602);
 });

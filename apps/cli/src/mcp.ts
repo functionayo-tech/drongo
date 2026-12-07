@@ -1,4 +1,5 @@
 import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
 import { DrongoOrchestrator, roles, specialties } from '@drongo/core';
 import type { RoleKind, SpecialtyTag } from '@drongo/protocol';
 
@@ -19,6 +20,7 @@ const tools = [
   }, ['role', 'prompt'])
 ];
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const cliVersion: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 class RpcError extends Error {
   constructor(readonly code: number, message: string) { super(message); }
@@ -64,7 +66,7 @@ export async function serveMcp() {
             initialized = true;
             result = {
               protocolVersion: versions.includes(String(params.protocolVersion)) ? params.protocolVersion : versions[0],
-              capabilities: { tools: {} }, serverInfo: { name: 'drongo', version: '0.1.0' }
+              capabilities: { tools: {} }, serverInfo: { name: 'drongo', version: cliVersion }
             };
             break;
           case 'ping': result = {}; break;

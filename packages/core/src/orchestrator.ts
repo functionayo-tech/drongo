@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, matchesGlob } from 'node:path';
+import { countRuns, isActiveRun } from '@drongo/protocol';
 import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
 import { adapters, collectLiveQuotas, runDoctor, unquote, verifyAgentProfile } from '@drongo/adapters';
 import type { AttemptInput, AttemptResult, QuotaProbeOptions } from '@drongo/adapters';
@@ -11,7 +12,7 @@ import { globalConfigDir, loadConfig, readConfig, roles, saveConfig } from './co
 import { forbidden, hash, InstructionEngine } from './instructions.js';
 import { projectIdForPath } from './projects.js';
 import { route } from './router.js';
-import { Store } from './store.js';
+import { isCurrentStep, Store } from './store.js';
 import type { RunContext } from './store.js';
 export interface StepInput extends AttemptInput {
   role: RoleKind;
@@ -27,7 +28,6 @@ export interface OrchestratorOptions {
   gates?: GateCommand[];
 }
 const now = () => new Date().toISOString();
-const terminal = ['succeeded', 'failed', 'cancelled'];
 const inFlight: Run['state'][] = ['queued', 'planning', 'executing', 'verifying', 'integrating'];
 const simulated: AgentProfile = {
   id: 'dry-run', name: 'Dry run', adapter: 'codex', model: 'simulated',
@@ -141,8 +141,7 @@ export class DrongoOrchestrator {
         name: this.config.projectName,
         rootPath: this.projectRoot,
         active: true,
-        taskCount: runs.length,
-        activeRunCount: runs.filter(r => !terminal.includes(r.state)).length
+        ...countRuns(runs)
       }],
       config: this.config,
       doctor: this.doctor,
@@ -416,6 +415,7 @@ export class DrongoOrchestrator {
           work,
           gates,
           dryRun: !!req.dryRun,
+          sessionStartEpoch: 0,
           ownerPid: process.pid
         });
       });
@@ -486,9 +486,14 @@ export class DrongoOrchestrator {
       const updatedAt = now();
       context.publishedSha ??= context.delivery?.candidateSha;
       context.work = this.trees.rewind(context.work, revision?.candidateSha ?? (context.publishedSha ? run.baseSha : undefined));
+      // Stamp legacy steps before advancing their first explicit round boundary.
+      for (const step of this.store.list('steps', id)) {
+        if (step.sessionStartEpoch === undefined) this.store.put('steps', { ...step, sessionStartEpoch: context.sessionStartEpoch ?? 0 });
+      }
       context.sessionStartEpoch = run.leaseEpoch + 1;
       context.ownerPid = process.pid;
-      context.feedback = revision ? prompt : undefined;
+      context.userFeedback = revision ? prompt : undefined;
+      context.verifierFeedback = undefined;
       context.delivery = revision && { ...revision, deliveredAction: 'rework-requested' };
       run.reworkRound = revision ? context.feedbackRound ?? run.reworkRound : 0;
       if (!revision) {
@@ -532,7 +537,7 @@ export class DrongoOrchestrator {
   }
   cancelRun(id: string) {
     const run = this.store.get('runs', id);
-    if (!terminal.includes(run.state)) {
+    if (isActiveRun(run.state)) {
       this.jobs.get(id)?.controller.abort();
       this.state(id, 'cancelled', { pendingCancellation: 'cancel' });
       if (!this.jobs.has(id) && ['paused', 'awaiting_approval'].includes(run.state)) this.cleanupCancelled(id);
@@ -569,12 +574,13 @@ export class DrongoOrchestrator {
     } : route(this.config, role, specialty, worker);
     const manifest = this.instructions.compile(profile, role, run.mandate);
     const kind = role === 'commander' ? 'plan' : role === 'verifier' ? 'verify' : 'work';
-    const steps = this.store.list('steps', id),
+    const steps = this.store.list('steps', id).filter(s => isCurrentStep(s, ctx)),
       prev = steps.filter(s => s.kind === kind);
     const step: Step = {
       id: randomUUID(),
       runId: id,
       logicalKey: kind,
+      sessionStartEpoch: ctx.sessionStartEpoch ?? 0,
       title: role,
       description: prompt.slice(0, 2000),
       revision: prev.length + 1,
@@ -705,7 +711,9 @@ export class DrongoOrchestrator {
     const commands = ctx.gates ?? this.commands(ctx.dryRun, work.path);
     for (;;) {
       const run = this.state(id, 'executing');
-      const task = [run.intent, ctx.plan, ctx.feedback, 'Implement in this workspace, or return a unified git diff for host application.'].filter(Boolean).join('\n\n');
+      const task = [run.intent, ctx.plan, ctx.userFeedback && 'User rework requirement: ' + ctx.userFeedback,
+        ctx.verifierFeedback && 'Verifier retry feedback: ' + ctx.verifierFeedback,
+        'Implement in this workspace, or return a unified git diff for host application.'].filter(Boolean).join('\n\n');
       const worker = await this.attempt(id, ctx, 'worker', work.path, task, [], signal);
       const patch = unquote(worker.result.text);
       if (worker.result.ok && /^(diff --git |--- )/.test(patch)) {
@@ -743,6 +751,7 @@ export class DrongoOrchestrator {
         id: randomUUID(),
         runId: id,
         logicalKey: 'gate',
+        sessionStartEpoch: ctx.sessionStartEpoch ?? 0,
         kind: 'gate',
         role: 'verifier',
         state: 'running',
@@ -773,8 +782,9 @@ export class DrongoOrchestrator {
         });
       }
       const diff = this.trees.diff(work, sha);
-      const review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, 'Review this candidate against the goal and host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.\n' + JSON.stringify({
+      const review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, 'Review this candidate against the goal as amended by any user rework requirement, and check the host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.\n' + JSON.stringify({
         goal: run.intent,
+        reworkRequirement: ctx.userFeedback,
         workerOk: worker.result.ok,
         gateResults,
         diff: diff.slice(0, 80000)
@@ -838,7 +848,7 @@ export class DrongoOrchestrator {
         return;
       }
       if (run.reworkRound >= run.mandate.maxReworkRounds) throw new Error('Rework limit reached: ' + reasons);
-      ctx.feedback = reasons;
+      ctx.verifierFeedback = reasons;
       this.store.setContext(id, ctx);
       this.state(id, 'executing', {
         reworkRound: run.reworkRound + 1
@@ -865,9 +875,10 @@ export class DrongoOrchestrator {
       if (delivery.deliveredAction) throw new Error('Delivery already resolved');
       if (req.action === 'merge') this.trees.merge(context.work, delivery.candidateSha);
       if (req.action === 'rework') {
-        context.feedback = req.feedback ?? 'Revise the candidate';
+        context.userFeedback = req.feedback ?? 'Revise the candidate';
+        context.verifierFeedback = undefined;
         context.feedbackRound = run.reworkRound + 1;
-        this.chat(id, 'user', context.feedback);
+        this.chat(id, 'user', context.userFeedback);
         context.ownerPid = process.pid;
         this.store.put('runs', {
           ...run,
@@ -896,7 +907,7 @@ export class DrongoOrchestrator {
     // Synchronous callers get the last snapshot while an expired cache is revalidated.
     if (Date.now() - this.quotaUpdated >= 30_000 && !this.collecting) void this.refreshQuotas().catch(() => {});
     return this.quotaCache.map(w => w.resetsAt && Date.parse(w.resetsAt) <= Date.now()
-      ? { ...w, stale: true, remainingPct: undefined } : { ...w });
+      ? { ...w, stale: true, remainingPct: undefined, confidence: w.source === 'magpie-gateway' ? 'unknown' : w.confidence } : { ...w });
   }
   async refreshQuotas(force = true): Promise<QuotaWindow[]> {
     if (!force && Date.now() - this.quotaUpdated < 30_000) return this.getQuotas();

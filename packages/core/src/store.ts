@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { countRuns } from '@drongo/protocol';
 import type { AgentEvent, Attempt, BossChatMessage, DeliverySummary, Run, RunDetailSnapshot, Step, Ticket, UsageRecord, Verdict } from '@drongo/protocol';
 import { checkedPath } from '@drongo/runtime';
 import type { GateCommand, Workspace } from '@drongo/runtime';
@@ -18,15 +20,42 @@ export interface RunContext {
   dryRun: boolean;
   gates?: GateCommand[];
   plan?: string;
-  feedback?: string;
+  userFeedback?: string;
+  verifierFeedback?: string;
   feedbackRound?: number;
   sessionStartEpoch?: number;
   publishedSha?: string;
   delivery?: DeliverySummary;
   ownerPid?: number;
 }
+export function isCurrentStep(step: Step, ctx: RunContext) {
+  return step.sessionStartEpoch === undefined || ctx.sessionStartEpoch === undefined || step.sessionStartEpoch === ctx.sessionStartEpoch;
+}
 export class Store {
   readonly db: DatabaseSync;
+  static readRunCounts(root: string) {
+    const unknown = { taskCount: null, activeRunCount: null };
+    try {
+      if (!statSync(root).isDirectory()) return unknown;
+      accessSync(root, constants.R_OK | constants.X_OK);
+      const path = checkedPath(root, '.drongo/runtime/drongo.sqlite');
+      try { statSync(path); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return countRuns([]);
+        throw error;
+      }
+      // Read a checkpointed database without SQLite creating WAL/SHM sidecars.
+      // When a writer has a WAL, use normal read locks to include its committed rows.
+      const wal = existsSync(path + '-wal');
+      if (wal && !existsSync(path + '-shm')) return unknown;
+      const db = new DatabaseSync(wal ? path : pathToFileURL(path).href + '?immutable=1', { readOnly: true });
+      try {
+        const states = db.prepare("SELECT json_extract(data, '$.state') AS state FROM runs").all();
+        return countRuns(states as Pick<Run, 'state'>[]);
+      } finally { db.close(); }
+    } catch {
+      return unknown;
+    }
+  }
   static quotaUsage(db: DatabaseSync): QuotaUsage[] {
     const rows = db.prepare(`SELECT data FROM usage_records
       WHERE json_extract(data, '$.adapter') IN ('gemini', 'antigravity')
@@ -101,7 +130,15 @@ export class Store {
   context(id: string): RunContext {
     const row = this.db.prepare('SELECT data FROM contexts WHERE runId=?').get(id);
     if (!row) throw new Error('Missing execution context');
-    return JSON.parse(String(row.data));
+    const ctx: RunContext & { feedback?: string } = JSON.parse(String(row.data));
+    if (ctx.feedback !== undefined) {
+      // v0.2.1 stored user requests and verifier retry notes in the same field.
+      const lastUser = this.list('chat_messages', id).findLast(m => m.role === 'user');
+      ctx.userFeedback = lastUser?.deliverySummary ? lastUser.content : undefined;
+      if (ctx.feedback !== ctx.userFeedback) ctx.verifierFeedback = ctx.feedback;
+      delete ctx.feedback;
+    }
+    return ctx;
   }
   appendEvent(event: Omit<AgentEvent, 'seq'>): AgentEvent {
     const seq = Number(this.db.prepare('INSERT INTO events(runId,data) VALUES(?,?)').run(event.runId, JSON.stringify(event)).lastInsertRowid);
@@ -121,15 +158,33 @@ export class Store {
     }));
   }
   snapshot(id: string): RunDetailSnapshot {
+    // Pin all reads to one SQLite snapshot even when another process resends a prompt.
+    this.db.exec('SAVEPOINT run_snapshot');
+    try { return this.readSnapshot(id); }
+    finally { this.db.exec('RELEASE run_snapshot'); }
+  }
+  private readSnapshot(id: string): RunDetailSnapshot {
+    const run = this.get('runs', id);
+    const ctx = this.context(id);
+    const steps = this.list('steps', id);
+    const attempts = this.list('attempts', id);
+    const verdicts = this.list('verdicts', id);
+    const current = steps.filter(s => isCurrentStep(s, ctx));
+    const ids = new Set(current.map(s => s.id));
     return {
-      run: this.get('runs', id),
+      run,
       messages: this.list('chat_messages', id),
-      steps: this.list('steps', id),
-      attempts: this.list('attempts', id),
-      verdicts: this.list('verdicts', id),
+      steps: current,
+      attempts: attempts.filter(a => ids.has(a.stepId)),
+      verdicts: verdicts.filter(v => ids.has(v.stepId)),
+      history: {
+        steps: steps.filter(s => !ids.has(s.id)),
+        attempts: attempts.filter(a => !ids.has(a.stepId)),
+        verdicts: verdicts.filter(v => !ids.has(v.stepId))
+      },
       usageRecords: this.list('usage_records', id),
       events: this.events(id),
-      delivery: this.context(id).delivery
+      delivery: ctx.delivery
     };
   }
   recoverIncompleteRuns() {

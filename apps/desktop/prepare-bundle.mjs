@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,7 +30,7 @@ for (const pkg of packages) {
     JSON.stringify(
       {
         name: pkg.name,
-        version: '0.1.0',
+        version: JSON.parse(readFileSync(join(pkg.src, 'package.json'), 'utf8')).version,
         type: 'module',
         main: './dist/index.js',
         exports: { '.': './dist/index.js' },

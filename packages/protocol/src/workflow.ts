@@ -20,6 +20,14 @@ export type RunState =
   | 'failed'
   | 'cancelled';
 
+export function isActiveRun(state: RunState) {
+  return !['succeeded', 'failed', 'cancelled'].includes(state);
+}
+
+export function countRuns(runs: Pick<Run, 'state'>[]) {
+  return { taskCount: runs.length, activeRunCount: runs.filter(r => isActiveRun(r.state)).length };
+}
+
 export type StepKind = 'plan' | 'work' | 'gate' | 'verify' | 'integrate';
 
 export type StepState =
@@ -92,6 +100,7 @@ export interface Run {
 export interface Step {
   id: string;
   runId: string;
+  sessionStartEpoch?: number;
   logicalKey: string;
   title: string;
   description: string;

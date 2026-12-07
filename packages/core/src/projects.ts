@@ -103,10 +103,10 @@ export class ProjectRegistry {
 
   toSummaries(
     activeId: string,
-    stats?: (projectId: string) => { taskCount: number; activeRunCount: number }
+    stats?: (projectId: string, rootPath: string) => Pick<ProjectSummary, 'taskCount' | 'activeRunCount'>
   ): ProjectSummary[] {
     return this.readAll().map((p) => {
-      const s = stats?.(p.id) ?? { taskCount: 0, activeRunCount: 0 };
+      const s = stats?.(p.id, p.rootPath) ?? { taskCount: null, activeRunCount: null };
       return {
         id: p.id,
         name: p.name,

@@ -219,6 +219,10 @@ test('bad candidate → host failure → REJECT → repaired candidate → host 
   const s = await o.waitForRun(id);
   assert.equal(s.run.state, 'succeeded', JSON.stringify(s.events.at(-2)));
   assert.deepEqual(s.verdicts.map(v => v.decision), ['REJECT', 'PASS']);
+  assert.deepEqual(s.steps.map(step => step.kind), ['plan', 'work', 'gate', 'verify', 'work', 'gate', 'verify']);
+  assert.deepEqual(s.steps.map(step => step.deps), s.steps.map((_, i) => i ? [s.steps[i - 1].id] : []));
+  assert.equal(new Set(s.steps.map(step => step.sessionStartEpoch)).size, 1);
+  assert.deepEqual(s.history.steps, []);
   assert.deepEqual(s.verdicts.map(v => v.gateResults[0].exitCode), [1, 0]);
   assert.equal(s.attempts.find(a => a.ordinal === 1 && a.summary === 'worker patch 1')?.outcome, 'failed');
   assert.equal(s.run.reworkRound, 1);
@@ -329,7 +333,7 @@ test('editing a prompt drains the old worker, replaces its conversation and retr
   await assert.rejects(o.editLastPrompt('missing', 'new'), /Unknown/);
   const edited = await o.editLastPrompt(id, 'bad plan', false);
   assert.equal(edited.run.state, 'planning');
-  assert.equal(edited.attempts.at(-1)?.outcome, 'cancelled');
+  assert.equal(edited.history.attempts.at(-1)?.outcome, 'cancelled');
   assert.deepEqual(edited.messages.map(m => m.content), ['bad plan']);
   const failed = await o.waitForRun(id);
   assert.equal(failed.run.state, 'failed');
@@ -371,10 +375,117 @@ test('editing from another orchestrator waits for cancellation before reusing th
   await started.promise;
   await using studio = await DrongoOrchestrator.open(root, options);
   const edited = await studio.editLastPrompt(id, 'Replacement', false);
-  assert.equal(edited.attempts[0].outcome, 'cancelled');
+  assert.equal(edited.history.attempts[0].outcome, 'cancelled');
   const done = await studio.waitForRun(id);
   assert.deepEqual(done.messages.map(m => m.content), ['Replacement', 'Dry-run commander']);
   assert.equal(done.run.state, 'awaiting_approval');
+});
+function workflowFixture(t: TestContext, root: string) {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+  return { doctor, globalDir: join(root, 'global'), quotaProbe: { codexSessionsDir: join(root, 'sessions'), skipOpenUsage: true } };
+}
+test('resending a delivered initial prompt scopes the plan, gates and verdict to the new round', async t => {
+  const root = project(t);
+  await using o = await DrongoOrchestrator.open(root, {
+    ...workflowFixture(t, root),
+    executor: async i => ({ ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"OK"}' : i.run.intent,
+      usage: { confidence: 'exact', actualModel: 'fixture', inputTokens: 3 } })
+  });
+  const before = await o.dispatch({ intent: 'Original', dryRun: true, autoApprove: true });
+  const id = before.run.id;
+  assert.equal(before.run.state, 'succeeded', before.run.error);
+  assert.equal(before.verdicts[0].decision, 'PASS');
+  assert.ok(before.verdicts[0].gateResults[0].passed);
+  assert.equal(before.usageRecords.length, 3);
+  await o.editLastPrompt(id, 'Replacement', false);
+  const pending = await o.waitForRun(id);
+  assert.equal(pending.run.state, 'awaiting_approval');
+  assert.deepEqual(pending.steps.map(s => [s.kind, s.revision, s.deps]), [['plan', 1, []]]);
+  assert.deepEqual(pending.attempts.map(a => a.summary), ['Replacement']);
+  assert.deepEqual(pending.verdicts, []);
+  assert.equal(pending.delivery, undefined);
+  assert.deepEqual(pending.history, { steps: before.steps, attempts: before.attempts, verdicts: before.verdicts });
+  assert.deepEqual(pending.events.slice(0, before.events.length), before.events);
+  assert.deepEqual(pending.usageRecords.slice(0, 3), before.usageRecords);
+  assert.equal(pending.usageRecords.length, 4);
+  o.approveRun(id);
+  const after = await o.waitForRun(id);
+  assert.equal(after.run.state, 'succeeded', after.run.error);
+  assert.deepEqual(after.steps.map(s => s.kind), ['plan', 'work', 'gate', 'verify']);
+  assert.deepEqual(after.steps.map(s => s.deps), after.steps.map((_, i) => i ? [after.steps[i - 1].id] : []));
+  assert.deepEqual(after.attempts.map(a => a.stepId), after.steps.filter(s => s.kind !== 'gate').map(s => s.id));
+  assert.deepEqual(after.verdicts.map(v => v.stepId), [after.steps[3].id]);
+  assert.equal(after.delivery?.verdict.id, after.verdicts[0].id);
+  assert.deepEqual(after.history, pending.history);
+});
+test('v0.2.1 pending plans without epoch metadata stay current until edited', async t => {
+  const root = project(t);
+  await using o = await DrongoOrchestrator.open(root, workflowFixture(t, root));
+  const before = await o.dispatch({ intent: 'Legacy task', dryRun: true, autoApprove: false });
+  const id = before.run.id;
+  const { sessionStartEpoch, ...legacyStep } = before.steps[0];
+  const { sessionStartEpoch: epoch, ...legacyContext } = o.store.context(id);
+  o.store.put('steps', legacyStep);
+  o.store.setContext(id, legacyContext);
+  assert.deepEqual(o.getRun(id).steps, [legacyStep]);
+  // Some v0.2.1 contexts already carried a boundary for agent session reuse.
+  o.store.setContext(id, { ...legacyContext, sessionStartEpoch: 1 });
+  assert.deepEqual(o.getRun(id).steps, [legacyStep]);
+  await o.editLastPrompt(id, 'Revised legacy task', false);
+  const revised = await o.waitForRun(id);
+  assert.deepEqual(revised.history.steps.map(s => s.id), [legacyStep.id]);
+  assert.deepEqual(revised.steps.map(s => s.deps), [[]]);
+});
+test('review checks the active user requirement against the candidate on every rework attempt', async t => {
+  const root = project(t);
+  const goal = 'Write a one-line greeting';
+  const requirement = 'Change the greeting to two lines';
+  const edited = 'Greet the reader in Spanish';
+  const rejection = 'The candidate still has only one line';
+  const workerPrompts: string[] = [];
+  const reviews: { goal: string; reworkRequirement?: string; diff: string }[] = [];
+  await using o = await DrongoOrchestrator.open(root, {
+    ...workflowFixture(t, root),
+    executor: async i => {
+      if (i.role === 'worker') {
+        workerPrompts.push(i.prompt);
+        const greeting = i.prompt.includes(edited) ? 'Hola' : i.prompt.includes(rejection) ? 'Hello\nfriend' : 'Hello';
+        writeFileSync(join(i.cwd, 'greeting.txt'), greeting + '\n');
+      }
+      if (i.role === 'verifier') {
+        const review = JSON.parse(i.prompt.slice(i.prompt.indexOf('\n') + 1));
+        reviews.push(review);
+        const reject = review.reworkRequirement === requirement && !review.diff.includes('+friend\n');
+        return { ok: true, text: JSON.stringify({ decision: reject ? 'REJECT' : 'PASS', summary: reject ? rejection : 'Accepted' }) };
+      }
+      return { ok: true, text: 'done' };
+    }
+  });
+  const initial = await o.dispatch({ intent: goal, dryRun: true, autoApprove: true });
+  const id = initial.run.id;
+  o.deliverRun(id, { action: 'rework', feedback: requirement });
+  const revised = await o.waitForRun(id);
+  assert.equal(reviews[1].goal, goal);
+  assert.equal(reviews[1].reworkRequirement, requirement);
+  assert.match(reviews[1].diff, /\+Hello\n/);
+  assert.doesNotMatch(reviews[1].diff, /\+friend/);
+  assert.deepEqual(revised.verdicts.slice(-2).map(v => v.decision), ['REJECT', 'PASS']);
+  assert.equal(reviews[2].goal, goal);
+  assert.equal(reviews[2].reworkRequirement, requirement);
+  assert.match(reviews[2].diff, /\+Hello\n\+friend\n/);
+  assert.ok(workerPrompts[1].includes(requirement));
+  assert.ok(workerPrompts[2].includes(requirement) && workerPrompts[2].includes(rejection));
+  assert.equal(revised.run.state, 'succeeded', revised.run.error);
+  assert.equal(revised.delivery?.candidateSha, revised.verdicts.at(-1)?.candidateSha);
+  await o.editLastPrompt(id, edited);
+  const resent = await o.waitForRun(id);
+  assert.equal(resent.run.state, 'succeeded', resent.run.error);
+  assert.ok(workerPrompts[3].includes(edited) && workerPrompts[3].includes(goal));
+  assert.ok(!workerPrompts[3].includes(requirement) && !workerPrompts[3].includes(rejection));
+  assert.equal(reviews[3].goal, goal);
+  assert.equal(reviews[3].reworkRequirement, edited);
+  assert.ok(!JSON.stringify(reviews[3]).includes(requirement));
+  assert.match(reviews[3].diff, /\+Hola\n/);
 });
 test('approved delivery can be returned with feedback and republished on the same branch', async t => {
   const root = project(t);

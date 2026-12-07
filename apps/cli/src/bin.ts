@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runDoctor } from '@drongo/adapters';
 import type { RoleKind } from '@drongo/protocol';
 import { startServer } from './server.js';
@@ -13,7 +15,6 @@ export async function main(args = process.argv.slice(2)) {
     const { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
     const { homedir } = await import('node:os');
     const { join } = await import('node:path');
-    const { fileURLToPath } = await import('node:url');
     const binPath = fileURLToPath(import.meta.url);
     const configRoot = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'drongo', 'hooks');
     mkdirSync(configRoot, { recursive: true });
@@ -195,7 +196,17 @@ export async function main(args = process.argv.slice(2)) {
     await o.close();
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(e => {
+export function isDirectCliInvocation(metaUrl: string, argv1: string | undefined) {
+  if (!argv1) return false;
+  function canonical(path: string) {
+    try { return realpathSync.native(path); }
+    catch { return resolve(path); }
+  }
+  const modulePath = canonical(fileURLToPath(metaUrl));
+  const entryPath = canonical(argv1);
+  return process.platform === 'win32' ? modulePath.toLowerCase() === entryPath.toLowerCase() : modulePath === entryPath;
+}
+if (isDirectCliInvocation(import.meta.url, process.argv[1])) main().catch(e => {
   console.error(e.message);
   process.exitCode = 1;
 });

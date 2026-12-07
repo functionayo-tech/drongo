@@ -585,6 +585,7 @@ export function createGoldenReplayFixture(projectRoot = 'D:/projects/demo-app'):
   ];
 
   const runSnapshot: RunDetailSnapshot = {
+    history: { steps: [], attempts: [], verdicts: [] },
     run,
     messages: chatMessages,
     steps,

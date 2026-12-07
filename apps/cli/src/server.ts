@@ -4,7 +4,8 @@ import { readFile, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkedPath } from '@drongo/runtime';
-import { DrongoOrchestrator, ProjectRegistry } from '@drongo/core';
+import { DrongoOrchestrator, ProjectRegistry, Store } from '@drongo/core';
+import { countRuns } from '@drongo/protocol';
 import type { AgentEvent, ArchiveRunRequest, BootstrapResponse, EditPromptRequest, InstructionScope, RegisterProjectRequest, RenameProjectRequest, RoleKind } from '@drongo/protocol';
 
 const studio = process.env.DRONGO_STUDIO_DIR || fileURLToPath(new URL('../../studio/dist/', import.meta.url));
@@ -17,8 +18,6 @@ const types: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2'
 };
-
-const terminal = ['succeeded', 'failed', 'cancelled'];
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -101,14 +100,9 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
       ...base,
       projectId,
       csrfToken: sharedCsrf,
-      projects: registry.toSummaries(projectId, (pid) => {
+      projects: registry.toSummaries(projectId, (pid, rootPath) => {
         const inst = pool.get(pid);
-        if (!inst) return { taskCount: 0, activeRunCount: 0 };
-        const runs = inst.listRuns();
-        return {
-          taskCount: runs.length,
-          activeRunCount: runs.filter((r) => !terminal.includes(r.state)).length
-        };
+        return inst ? countRuns(inst.listRuns()) : Store.readRunCounts(rootPath);
       })
     };
   }

@@ -63,6 +63,59 @@ test('local probes select newest Codex limits and deduplicate recent Claude API 
   assert.equal(again[0].remainingPct, undefined);
   assert.equal(again.find(w => w.source === 'claude-local-sessions')?.used, 0);
 });
+test('Magpie account windows preserve identities and expose only fresh percentage readings as exact', async t => {
+  const future = '2099-12-07T18:00:00.000Z';
+  const past = '2020-12-07T18:00:00.000Z';
+  const asOf = '2026-12-07T08:00:00.000Z';
+  const account = { provider: 'codex', name: 'work-account', alias: 'Work', plan: 'plus', asOf };
+  let body: unknown = { data: [
+    { ...account, windows: [
+      { name: '5h', used: 35, remaining: 65, resetsAt: future, balance: null, notReadSince: null },
+      { name: 'Weekly', used: 1, resetsAt: Date.parse(future) / 1000, lane: 'fast', pool: 'shared' },
+      { name: 'expired', used: 10, resetsAt: past }, { name: 'unread', remaining: 90, notReadSince: asOf },
+      { name: 'balance', remaining: 99, balance: 0 }, { name: 'text', text: true, used: 0 }, { name: 'missing' }
+    ] },
+    { ...account, name: 'personal', alias: 'Home', windows: [{ name: '5h', remaining_percent: 0, resetsAt: Date.parse(future) }] },
+    { ...account, windows: [] }, account,
+    { ...account, error: 'offline', windows: [{ name: 'error', used: 10 }] },
+    { ...account, readError: 'timeout', windows: [{ name: 'read error', used: 10 }] }
+  ] };
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/v1/magpie/quotas');
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const previous = process.env.DRONGO_MAGPIE_URL;
+  process.env.DRONGO_MAGPIE_URL = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DRONGO_MAGPIE_URL;
+    else process.env.DRONGO_MAGPIE_URL = previous;
+    server.close();
+  });
+  const read = () => collectLiveQuotas([], [], { skipOpenUsage: true });
+  const windows = await read();
+  assert.equal(windows.length, 7);
+  assert.equal(new Set(windows.map(w => w.id)).size, 7);
+  assert.equal(new Set(windows.map(w => w.label)).size, 7);
+  assert.ok(windows.every(w => w.source === 'magpie-gateway' && w.observedAt === asOf));
+  assert.match(windows[0].provider, /Work.*work-account.*plus/);
+  assert.match(windows[1].label, /Weekly.*fast.*shared/);
+  assert.match(windows[4].provider, /Home.*personal/);
+  assert.deepEqual(windows.filter(w => !w.stale).map(w => [w.windowKind, w.remainingPct, w.resetsAt, w.confidence]),
+    [['5h', 65, future, 'exact'], ['weekly', 99, future, 'exact'], ['5h', 0, future, 'exact']]);
+  for (const i of [2, 3, 5, 6]) {
+    assert.equal(windows[i].stale, true);
+    assert.equal(windows[i].confidence, 'unknown');
+    assert.equal(windows[i].remainingPct, undefined);
+  }
+  assert.equal(windows[2].resetsAt, past);
+  body = [{ provider: 'Codex', windowName: 'Weekly', usedPct: 20 }];
+  const [flat] = await read();
+  assert.deepEqual([flat.label, flat.windowKind, flat.remainingPct, flat.confidence], ['Weekly', 'weekly', 80, 'exact']);
+  const native = { ...flat, source: 'custom', id: 'custom-weekly', confidence: 'estimated' };
+  body = { quotas: [native] };
+  assert.deepEqual(await read(), [native]);
+});
 test('5h ledger counts stay scoped to each pool and survive a failed Magpie refresh', async t => {
   const remote = { id: 'extra', provider: 'Magpie', poolId: 'bridge', label: 'Credits', unit: 'usd', windowKind: 'credits',
     used: 5, source: 'magpie', confidence: 'exact', observedAt: new Date().toISOString() };

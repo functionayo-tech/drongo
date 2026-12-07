@@ -20,12 +20,17 @@ import type {
   Verdict,
 } from './workflow.js';
 
-export interface RunDetailSnapshot {
-  run: Run;
-  messages: BossChatMessage[];
+export interface RunExecutionRecords {
   steps: Step[];
   attempts: Attempt[];
   verdicts: Verdict[];
+}
+
+/** Execution records are scoped to the current round. Events and usage span the whole run. */
+export interface RunDetailSnapshot extends RunExecutionRecords {
+  run: Run;
+  messages: BossChatMessage[];
+  history: RunExecutionRecords; // Execution records from earlier rounds.
   events: AgentEvent[];
   usageRecords: UsageRecord[];
   delivery?: DeliverySummary;
@@ -36,8 +41,8 @@ export interface ProjectSummary {
   name: string;
   rootPath: string;
   active: boolean;
-  taskCount: number;
-  activeRunCount: number;
+  taskCount: number | null;
+  activeRunCount: number | null;
 }
 
 export interface RegisterProjectRequest {

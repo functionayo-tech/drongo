@@ -314,6 +314,14 @@ async function openUsageWindows(now: number): Promise<QuotaWindow[]> {
   }
 }
 
+function magpiePercent(window: Record<string, unknown>) {
+  if (window.text === true || window.balance != null) return undefined;
+  const remaining = number(window.remaining);
+  if (remaining !== undefined) return remaining;
+  const used = number(window.used);
+  return used !== undefined ? 100 - used : parsePercent(window);
+}
+
 function normalizeExternalQuotaRows(rows: unknown[], sourceName: string, now: number): QuotaWindow[] {
   const out: QuotaWindow[] = [];
   for (let idx = 0; idx < rows.length; idx++) {
@@ -343,30 +351,32 @@ function normalizeExternalQuotaRows(rows: unknown[], sourceName: string, now: nu
           : lower.includes('gemini') || lower.includes('google')
             ? 'gemini'
             : lower.replace(/[^a-z0-9-]+/g, '-');
-    const remainingPct = parsePercent(raw);
-    if (remainingPct === undefined) continue;
-    const resetsAt = parseResetIso(raw.resetsAt ?? raw.resets_at ?? raw.resetTime ?? raw.reset_at);
-    const label = str(raw.label) || str(raw.window) || str(raw.windowName) || 'Quota Window';
-    const windowKind: QuotaWindow['windowKind'] = label.toLowerCase().includes('week')
-      ? 'weekly'
-      : label.toLowerCase().includes('5h')
-        ? '5h'
-        : label.toLowerCase().includes('day')
-          ? 'daily'
-          : 'rolling';
-    out.push({
-      id: `${sourceName}-${adapterKey}-${idx}`,
-      poolId: `sub-${adapterKey}`,
-      provider,
-      label,
-      windowKind,
-      unit: 'percent',
-      remainingPct,
-      ...(resetsAt ? { resetsAt } : {}),
-      observedAt: str(raw.observedAt) || new Date(now).toISOString(),
-      source: sourceName,
-      confidence: 'exact'
-    });
+    const windows = Array.isArray(raw.windows) ? raw.windows : undefined;
+    const account = windows && [...new Set([str(raw.alias), str(raw.name), str(raw.plan)].filter(Boolean))].join(' / ');
+    for (const [index, value] of (windows ?? [raw]).entries()) {
+      const w = object(value);
+      const remainingPct = windows ? magpiePercent(w) : parsePercent(w);
+      if (remainingPct === undefined || remainingPct < 0 || remainingPct > 100) continue;
+      const resetsAt = parseResetIso(w.resetsAt ?? w.resets_at ?? w.resetTime ?? w.reset_at);
+      const stale = windows && (w.notReadSince != null || !!str(raw.error)?.trim() || !!str(raw.readError)?.trim()
+        || (resetsAt !== undefined && Date.parse(resetsAt) <= now));
+      const name = (windows && str(w.name)) || str(w.label) || str(w.window) || str(w.windowName) || 'Quota Window';
+      const lowerName = name.toLowerCase();
+      const id = `${sourceName}-${adapterKey}-${idx}`;
+      out.push({
+        id: windows ? `${id}-${index}` : id,
+        poolId: `sub-${adapterKey}`,
+        provider: account ? `${provider} (${account})` : provider,
+        label: windows ? [account, name, str(w.lane), str(w.pool)].filter(Boolean).join(' · ') : name,
+        windowKind: lowerName.includes('week') ? 'weekly' : lowerName.includes('5h') ? '5h' : /day|daily/.test(lowerName) ? 'daily' : 'rolling',
+        unit: 'percent',
+        ...(stale ? { stale: true } : { remainingPct }),
+        ...(resetsAt ? { resetsAt } : {}),
+        observedAt: (windows && (str(raw.asOf) || str(raw.readAt))) || str(raw.observedAt) || new Date(now).toISOString(),
+        source: sourceName,
+        confidence: stale ? 'unknown' : 'exact'
+      });
+    }
   }
   return out;
 }

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  countRuns,
   createGoldenReplayFixture,
   type BootstrapResponse,
   type CompiledInstructionsManifest,
@@ -647,6 +648,7 @@ export default function App() {
             <div className="sidebar-section-label">{t('sectionProjects')}</div>
             {data.projects.map((proj) => {
               const isActive = proj.id === data.projectId;
+              const counts = isActive && !demoMode ? countRuns(data.runs) : proj;
               const isRenaming = renamingProjectId === proj.id;
               return (
                 <div key={proj.id} className="project-block">
@@ -678,6 +680,11 @@ export default function App() {
                       )}
                     </span>
 
+                    {!isRenaming && (
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)', flexShrink: 0 }} title={t('projectCounts')}>
+                        {counts.taskCount ?? '?'} / {counts.activeRunCount ?? '?'}
+                      </span>
+                    )}
                     {!isRenaming && (
                       <span className="row-actions" onClick={(e) => e.stopPropagation()}>
                         {isActive && (
