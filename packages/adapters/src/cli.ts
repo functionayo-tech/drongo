@@ -1,5 +1,5 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { resolveCommandInvocation, runManagedProcess } from '@drongo/runtime';
 import type { AdapterKind } from '@drongo/protocol';
@@ -107,76 +107,57 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
       }
     },
     async runAttempt(input) {
-      let dir: string | undefined,
-        text = '',
+      let text = '',
         sessionRef = input.sessionRef,
         usage: Meter | undefined,
         failed = false,
         completed = false;
-      try {
-        if (kind === 'claude' && input.instructions) {
-          dir = mkdtempSync(join(tmpdir(), 'drongo-instructions-'));
-          const instructionFile = join(dir, 'system.md');
-          writeFileSync(instructionFile, input.instructions, {
-            mode: 0o600
-          });
-          input = {
-            ...input,
-            instructionFile
-          };
-        }
-        const spec = adapter.buildCommand(input);
-        const runCommand = resolveCmd(input.profile.command);
-        const childEnv = kind === 'claude'
-          ? Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE'))
-          : undefined;
-        const result = await runManagedProcess({
-          ...spec,
-          command: runCommand,
-          cwd: input.cwd,
-          env: childEnv,
-          signal: input.signal,
-          timeoutMs: input.timeoutMs ?? 300000,
-          onStdout(line) {
-            for (const e of adapter.parseEventLine(line)) {
-              completed ||= !!e.terminal;
-              if (e.kind === 'message.delta') text += e.text ?? '';
-              if (e.kind === 'message.final' && e.text) text = e.text;
-              if (e.kind === 'error') {
-                failed = true;
-                text = e.text || 'Agent reported an error';
-              }
-              sessionRef = e.sessionRef ?? sessionRef;
-              usage = e.usage ?? usage;
-              input.onEvent?.(e);
+      const spec = adapter.buildCommand(input);
+      const runCommand = resolveCmd(input.profile.command);
+      const childEnv = kind === 'claude'
+        ? Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE'))
+        : undefined;
+      const result = await runManagedProcess({
+        ...spec,
+        command: runCommand,
+        cwd: input.cwd,
+        env: childEnv,
+        signal: input.signal,
+        timeoutMs: input.timeoutMs ?? 300000,
+        onStdout(line) {
+          for (const e of adapter.parseEventLine(line)) {
+            completed ||= !!e.terminal;
+            if (e.kind === 'message.delta') text += e.text ?? '';
+            if (e.kind === 'message.final' && e.text) text = e.text;
+            if (e.kind === 'error') {
+              failed = true;
+              text = e.text || 'Agent reported an error';
             }
-          }
-        });
-        const cumulativeUsage = kind === 'antigravity' ? usage : undefined;
-        if (cumulativeUsage && input.previousUsage && usage) {
-          usage = {
-            ...usage
-          };
-          for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'costUsd'] as const) {
-            if (usage[key] !== undefined) usage[key] = Math.max(0, usage[key]! - (input.previousUsage[key] ?? 0));
+            sessionRef = e.sessionRef ?? sessionRef;
+            usage = e.usage ?? usage;
+            input.onEvent?.(e);
           }
         }
-        const completedOk = completed || (kind === 'opencode' && result.exitCode === 0 && text.trim().length > 0);
-        const ok = result.exitCode === 0 && completedOk && !result.timedOut && !result.cancelled && !failed;
-        const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
-        return {
-          ok,
-          text: ok ? text : [text, diagnostic].filter(Boolean).join('\n'),
-          sessionRef,
-          usage,
-          cumulativeUsage
+      });
+      const cumulativeUsage = kind === 'antigravity' ? usage : undefined;
+      if (cumulativeUsage && input.previousUsage && usage) {
+        usage = {
+          ...usage
         };
-      } finally {
-        if (dir) rmSync(dir, {
-          recursive: true,
-          force: true
-        });
+        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'costUsd'] as const) {
+          if (usage[key] !== undefined) usage[key] = Math.max(0, usage[key]! - (input.previousUsage[key] ?? 0));
+        }
       }
+      const completedOk = completed || (kind === 'opencode' && result.exitCode === 0 && text.trim().length > 0);
+      const ok = result.exitCode === 0 && completedOk && !result.timedOut && !result.cancelled && !failed;
+      const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
+      return {
+        ok,
+        text: ok ? text : [text, diagnostic].filter(Boolean).join('\n'),
+        sessionRef,
+        usage,
+        cumulativeUsage
+      };
     },
     verify(profile, role, options) {
       return verifyWithAdapter(adapter, profile, role, options);

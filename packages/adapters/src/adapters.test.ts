@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterKind, AgentProfile, RoleKind, UsageRecord } from '@drongo/protocol';
@@ -160,14 +160,13 @@ test('all commands preserve literal task and explicit resume identifiers', () =>
     prompt: 'task & input',
     instructions: 'rules',
     sessionRef: 's1',
-    instructionFile: 'private.md',
     outputSchema: 'schema.json'
   };
   const c = adapters.codex.buildCommand(input);
   assert.deepEqual(c.args, ['exec', 'resume', 's1', '--json', '--model', 'fixture', '--output-schema', 'schema.json', '-']);
   assert.match(c.stdin!, /rules\n\ntask/);
   const a = adapters.claude.buildCommand(input);
-  assert.deepEqual(a.args, ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'fixture', '--append-system-prompt-file', 'private.md', '--resume', 's1']);
+  assert.deepEqual(a.args, ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'fixture', '--append-system-prompt', input.instructions, '--resume', 's1']);
   assert.equal(a.stdin, input.prompt);
   assert.deepEqual(adapters.antigravity.buildCommand(input).args, ['--add-dir', input.cwd, '--output-format', 'stream-json', '--model', 'fixture', '-p', c.stdin]);
   assert.deepEqual(adapters.gemini.buildCommand(input).args, ['--output-format', 'stream-json', '--model', 'fixture', '--resume', 's1', '--prompt', c.stdin]);
@@ -357,7 +356,7 @@ test('doctor reports all adapters and actual host runtime', async () => {
   assert.match(d.gitVersion!, /git version/);
   assert.deepEqual(d.tools.map(t => t.adapter).sort(), Object.keys(adapters).sort());
 });
-test('Claude receives its private prompt file and incomplete streams fail admission', async t => {
+test('Claude receives exact layered rules via argv or stdin and incomplete streams fail admission', async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'drongo-claude-'));
   t.after(() => rmSync(cwd, {
     recursive: true,
@@ -368,7 +367,7 @@ test('Claude receives its private prompt file and incomplete streams fail admiss
   writeFileSync(wrapper, process.platform === 'win32' ? '@"node" "%~dp0\\agent.cjs" %*' : '#!/bin/sh\nexec "' + process.execPath + '" "' + file + '" "$@"\n', {
     mode: 0o700
   });
-  writeFileSync(file, ['const fs=require("fs"),path=process.argv[process.argv.indexOf("--append-system-prompt-file")+1]', 'if(fs.readFileSync(path,"utf8")!=="private rules")process.exit(1)', 'if(process.platform!=="win32" && (fs.statSync(path).mode & 63))process.exit(2)', 'console.log(JSON.stringify({type:"result",subtype:"success",result:path}))'].join(';\n'));
+  writeFileSync(file, 'const stdin=require("fs").readFileSync(0,"utf8");console.log(JSON.stringify({type:"result",subtype:"success",result:JSON.stringify({args:process.argv.slice(2),stdin})}));');
   const input = {
     profile: {
       ...profile('claude'),
@@ -376,11 +375,17 @@ test('Claude receives its private prompt file and incomplete streams fail admiss
     },
     cwd,
     prompt: 'task',
-    instructions: 'private rules'
+    instructions: '## Project\nUse "quoted" rules & UTF-8.\n\n## Role\nVerify the patch.'.padEnd(16000, '.')
   };
-  const result = await adapters.claude.runAttempt(input);
-  assert.equal(result.ok, true, result.text);
-  assert.equal(existsSync(result.text), false);
+  for (const rules of [input.instructions, input.instructions + '!', '']) {
+    const result = await adapters.claude.runAttempt({ ...input, instructions: rules });
+    assert.equal(result.ok, true, result.text);
+    const direct = rules.length === 16000;
+    assert.deepEqual(JSON.parse(result.text), {
+      args: ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'fixture', ...(direct ? ['--append-system-prompt', rules] : [])],
+      stdin: rules.length > 16000 ? rules + '\n\n' + input.prompt : input.prompt
+    });
+  }
   writeFileSync(file, 'console.log(JSON.stringify({type:"system",subtype:"init"}));');
   assert.equal((await adapters.claude.runAttempt(input)).ok, false);
 });

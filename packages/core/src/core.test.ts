@@ -300,6 +300,82 @@ test('cancellation before dispatch and during a worker fences late results', asy
   assert.equal(s.delivery, undefined);
   assert.equal(existsSync(path), false);
 });
+test('editing a prompt drains the old worker, replaces its conversation and retries failed planning', async t => {
+  const root = project(t);
+  const started = Promise.withResolvers<void>();
+  const goal = 'Implement the edited task with its updated acceptance criteria in this workspace';
+  const workerPrompts: string[] = [];
+  await using o = await DrongoOrchestrator.open(root, {
+    doctor, globalDir: join(root, 'global'),
+    executor: async i => {
+      if (i.role === 'commander') return { ok: i.run.intent !== 'bad plan', text: i.run.intent === 'bad plan' ? 'Planner unavailable' : 'Plan for ' + i.run.intent };
+      if (i.role === 'verifier') return { ok: true, text: '{"decision":"PASS","summary":"Verified"}' };
+      workerPrompts.push(i.prompt);
+      if (i.run.intent === 'original') {
+        started.resolve();
+        await new Promise<void>(resolve => i.signal!.addEventListener('abort', () => resolve(), { once: true }));
+        writeFileSync(join(i.cwd, 'aborted.txt'), 'late result');
+        return { ok: true, text: 'late result', sessionRef: 'stale-session' };
+      }
+      assert.equal(i.sessionRef, undefined);
+      assert.equal(existsSync(join(i.cwd, 'aborted.txt')), false);
+      return { ok: true, text: 'done' };
+    }
+  });
+  const original = o.createRun({ intent: 'original', autoApprove: true, dryRun: true });
+  const id = original.run.id;
+  await started.promise;
+  await assert.rejects(o.editLastPrompt(id, '  '), /non-empty/);
+  await assert.rejects(o.editLastPrompt('missing', 'new'), /Unknown/);
+  const edited = await o.editLastPrompt(id, 'bad plan', false);
+  assert.equal(edited.run.state, 'planning');
+  assert.equal(edited.attempts.at(-1)?.outcome, 'cancelled');
+  assert.deepEqual(edited.messages.map(m => m.content), ['bad plan']);
+  const failed = await o.waitForRun(id);
+  assert.equal(failed.run.state, 'failed');
+  assert.equal(failed.run.error, 'Planner unavailable');
+  const retry = await o.editLastPrompt(id, '  ' + goal + '\n', true);
+  assert.equal(retry.run.error, undefined);
+  assert.equal(retry.delivery, undefined);
+  assert.ok(retry.run.leaseEpoch > failed.run.leaseEpoch);
+  assert.equal(retry.run.intent, goal);
+  assert.equal(retry.run.title, goal.slice(0, 60));
+  assert.equal(retry.run.mandate.goal, goal);
+  assert.equal(retry.run.mandate.criteria[0].description, goal);
+  assert.equal(o.store.get('tickets', retry.run.ticketId).intent, goal);
+  assert.notEqual(retry.run.mandate.hash, failed.run.mandate.hash);
+  const done = await o.waitForRun(id);
+  assert.equal(done.run.state, 'succeeded', done.run.error);
+  assert.deepEqual(done.messages.map(m => m.content), [goal, 'Plan for ' + goal, 'Verified']);
+  assert.equal(done.messages[0].id, original.messages[0].id);
+  assert.match(workerPrompts[1], new RegExp(goal));
+  assert.doesNotMatch(workerPrompts[1], /original|bad plan/);
+  await o.editLastPrompt(id, 'Edit the delivered initial task', true);
+  const redone = await o.waitForRun(id);
+  assert.equal(redone.run.state, 'succeeded', redone.run.error);
+  assert.equal(redone.delivery?.resultBranch, done.delivery?.resultBranch);
+});
+test('editing from another orchestrator waits for cancellation before reusing the workspace', async t => {
+  const root = project(t);
+  const started = Promise.withResolvers<void>();
+  const options = { doctor, globalDir: join(root, 'global') };
+  await using cli = await DrongoOrchestrator.open(root, {
+    ...options,
+    executor: async i => {
+      started.resolve();
+      await new Promise<void>(resolve => i.signal!.addEventListener('abort', () => resolve(), { once: true }));
+      return { ok: true, text: 'obsolete plan' };
+    }
+  });
+  const id = cli.createRun({ intent: 'original', dryRun: true }).run.id;
+  await started.promise;
+  await using studio = await DrongoOrchestrator.open(root, options);
+  const edited = await studio.editLastPrompt(id, 'Replacement', false);
+  assert.equal(edited.attempts[0].outcome, 'cancelled');
+  const done = await studio.waitForRun(id);
+  assert.deepEqual(done.messages.map(m => m.content), ['Replacement', 'Dry-run commander']);
+  assert.equal(done.run.state, 'awaiting_approval');
+});
 test('approved delivery can be returned with feedback and republished on the same branch', async t => {
   const root = project(t);
   let feedback = '';
@@ -309,6 +385,8 @@ test('approved delivery can be returned with feedback and republished on the sam
     executor: async i => {
       if (i.role === 'worker') {
         feedback = i.prompt;
+        if (feedback.includes('Change the revision')) writeFileSync(join(i.cwd, 'superseded.txt'), 'old feedback');
+        if (feedback.includes('Edited feedback')) assert.equal(existsSync(join(i.cwd, 'superseded.txt')), false);
         writeFileSync(join(i.cwd, 'revision.txt'), String(i.run.reworkRound));
       }
       return {
@@ -332,6 +410,17 @@ test('approved delivery can be returned with feedback and republished on the sam
   assert.match(feedback, /Change the revision/);
   assert.equal(before.delivery?.resultBranch, after.delivery?.resultBranch);
   assert.notEqual(before.delivery?.candidateSha, after.delivery?.candidateSha);
+  const edited = await o.editLastPrompt(id, 'Edited feedback');
+  assert.equal(edited.run.intent, 'Revise file');
+  assert.equal(edited.run.mandate.hash, before.run.mandate.hash);
+  assert.equal(edited.delivery?.candidateSha, before.delivery?.candidateSha);
+  assert.deepEqual(edited.messages.filter(m => m.role === 'user').map(m => m.content), ['Revise file', 'Edited feedback']);
+  assert.equal(edited.messages.at(-1)?.id, after.messages.at(-2)?.id);
+  const redone = await o.waitForRun(id);
+  assert.equal(redone.run.state, 'succeeded', redone.run.error);
+  assert.match(feedback, /Edited feedback/);
+  assert.doesNotMatch(feedback, /Change the revision/);
+  assert.equal(redone.delivery?.resultBranch, after.delivery?.resultBranch);
   assert.equal(o.deliverRun(id, {
     action: 'keep-branch'
   }).delivery?.deliveredAction, 'kept-branch');

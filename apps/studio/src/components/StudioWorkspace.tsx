@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import type {
   BossChatMessage,
   DeliverySummary,
@@ -14,6 +14,7 @@ import {
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
+  Pencil,
   Play,
   RotateCcw,
   ShieldCheck,
@@ -36,6 +37,7 @@ interface StudioWorkspaceProps {
   onToggleAutoApprove: (next: boolean) => void;
   onOpenUsageDrawer: () => void;
   onSubmitIntent: (intent: string) => Promise<void>;
+  onEditLastPrompt?: (runId: string, prompt: string) => Promise<boolean>;
   onApproveRun: (runId: string) => Promise<void>;
   onCancelRun: (runId: string) => Promise<void>;
   onDeliverRun: (
@@ -181,6 +183,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   onToggleAutoApprove,
   onOpenUsageDrawer,
   onSubmitIntent,
+  onEditLastPrompt,
   onApproveRun,
   onCancelRun,
   onDeliverRun,
@@ -188,6 +191,26 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   t,
 }) => {
   const [draft, setDraft] = useState('');
+  const [edit, setEdit] = useState<string | null>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const lastUser = onEditLastPrompt && [...messages].reverse().find(m => m.role === 'user');
+  const failedRun = activeRun?.run.state === 'failed' ? activeRun : undefined;
+  const failedAttempt = failedRun && [...failedRun.attempts].reverse().find(a => a.outcome === 'failed');
+  const failure = failedRun?.run.error || failedAttempt?.errorMessage || failedAttempt?.summary
+    || failedRun?.events.filter(e => e.kind === 'error').at(-1)?.payload.summary;
+  const openEditor = () => {
+    if (edit !== null) editor.current?.focus();
+    else if (lastUser) setEdit(lastUser.content);
+  };
+  const closeEditor = () => {
+    setEdit(null);
+    composer.current?.focus();
+  };
+  const resend = async (prompt: string) => {
+    if (!activeRun || !onEditLastPrompt || busy || !prompt.trim()) return;
+    if (await onEditLastPrompt(activeRun.run.id, prompt.trim())) closeEditor();
+  };
   const [auxTab, setAuxTab] = useState<AuxTab>('flow');
   const [selectedStepId, setSelectedStepId] = useState<string | undefined>(undefined);
 
@@ -293,6 +316,12 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               messages.map((msg) => (
                 <div key={msg.id} className={`msg-row ${msg.role}`}>
                   <div className="msg-label">
+                    {msg.id === lastUser?.id && edit === null && (
+                      <button className="icon-btn prompt-pencil" disabled={busy} title={t('editPrompt')}
+                        aria-label={t('editPrompt')} onClick={openEditor}>
+                        <Pencil size={13} />
+                      </button>
+                    )}
                     <span>
                       {msg.role === 'user'
                         ? t('roleUser')
@@ -308,7 +337,26 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     </span>
                   </div>
 
-                  {msg.role === 'user' ? (
+                  {msg.id === lastUser?.id && edit !== null ? (
+                    <form className="prompt-editor" onSubmit={e => { e.preventDefault(); void resend(edit); }}>
+                      <textarea ref={editor} autoFocus aria-label={t('editPrompt')} value={edit} readOnly={busy}
+                        rows={Math.min(10, Math.max(3, edit.split('\n').length))}
+                        onChange={e => setEdit(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.nativeEvent.isComposing || busy) return;
+                          if (e.key === 'Escape') { e.preventDefault(); closeEditor(); }
+                          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                            e.preventDefault();
+                            void resend(edit);
+                          }
+                        }}
+                      />
+                      <div className="prompt-actions">
+                        <button type="button" className="btn btn-xs" disabled={busy} onClick={closeEditor}>{t('cancel')}</button>
+                        <button className="btn btn-cta btn-xs" disabled={busy || !edit.trim()}>{t('saveResend')}</button>
+                      </div>
+                    </form>
+                  ) : msg.role === 'user' ? (
                     <div className="msg-user-pill">{msg.content}</div>
                   ) : (
                     <div className="msg-assistant-body">
@@ -328,6 +376,24 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   )}
                 </div>
               ))
+            )}
+
+            {failedRun && (
+              <div className="sheet prompt-failure" role="status">
+                <strong><XCircle size={15} /> {t('runFailed')}</strong>
+                <p>{typeof failure === 'string' && failure.trim()
+                  ? failure.trim().split(/\r?\n/, 1)[0].slice(0, 300) : t('failureUnknown')}</p>
+                {lastUser && (
+                  <div className="prompt-actions">
+                    <button className="btn btn-xs" disabled={busy} onClick={openEditor}>
+                      <Pencil size={12} /> {t('editPrompt')}
+                    </button>
+                    <button className="btn btn-xs" disabled={busy} onClick={() => void resend(lastUser.content)}>
+                      <RotateCcw size={12} /> {t('retryPrompt')}
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
 
             {activeRun?.run.state === 'awaiting_approval' && (
@@ -361,11 +427,18 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
         <div className="composer-dock">
           <div className="composer-box">
             <textarea
+              ref={composer}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               placeholder={t('composerPlaceholder')}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'ArrowUp' && draft === '' && lastUser && !busy) {
+                  e.preventDefault();
+                  openEditor();
+                }
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
                   void handleSend();
                 }
               }}

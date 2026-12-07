@@ -126,6 +126,24 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   }
   await until('awaiting_approval');
   assert.doesNotMatch(wire, new RegExp('^id: ' + created.events[0].seq + '$', 'm'));
+  await t.test('POST edit-prompt requires CSRF and replaces the last prompt in the same run', async () => {
+    const prompt = 'Revise the original task and verify the updated goal through the API';
+    const path = base + '/edit-prompt';
+    const body = JSON.stringify({ prompt: '  ' + prompt + ' ', autoApprove: false });
+    assert.equal((await get(path, { method: 'POST', body })).status, 403);
+    assert.equal((await get(path, { method: 'POST', headers, body: '{"prompt":" "}' })).status, 400);
+    assert.equal((await get('/api/runs/missing/edit-prompt', { method: 'POST', headers, body })).status, 404);
+    const res = await get(path, { method: 'POST', headers, body });
+    assert.equal(res.status, 200);
+    const edited = await res.json() as RunDetailSnapshot;
+    assert.equal(edited.run.id, id);
+    assert.equal(edited.run.intent, prompt);
+    assert.equal(edited.run.mandate.goal, prompt);
+    assert.equal(edited.run.title, prompt.slice(0, 60));
+    assert.deepEqual(edited.messages.map(m => [m.id, m.role, m.content]), [[created.messages[0].id, 'user', prompt]]);
+    await until('id: ' + edited.events.at(-1)!.seq + '\n');
+    assert.equal((await o.waitForRun(id)).run.state, 'awaiting_approval');
+  });
   assert.equal((await get(base + '/approve', {
     method: 'POST',
     headers

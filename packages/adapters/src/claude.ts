@@ -1,9 +1,14 @@
-import { cliAdapter, meter, modelArgs, number, object, str } from './cli.js';
+import { cliAdapter, meter, modelArgs, number, object, prompt, str } from './cli.js';
 import type { AdapterEvent } from './types.js';
-export const claude = cliAdapter('claude', 'claude', i => ({
-  args: ['-p', '--output-format', 'stream-json', '--verbose', ...modelArgs(i), ...(i.instructionFile ? ['--append-system-prompt-file', i.instructionFile] : []), ...(i.sessionRef ? ['--resume', i.sessionRef] : [])],
-  stdin: i.prompt
-}), d => {
+export const claudePromptArgLimit = 16000;
+export const claude = cliAdapter('claude', 'claude', i => {
+  const rules = i.instructions ?? '';
+  const oversized = rules.length > claudePromptArgLimit;
+  return {
+    args: ['-p', '--output-format', 'stream-json', '--verbose', ...modelArgs(i), ...(rules && !oversized ? ['--append-system-prompt', rules] : []), ...(i.sessionRef ? ['--resume', i.sessionRef] : [])],
+    stdin: oversized ? prompt(i) : i.prompt
+  };
+}, d => {
   if (d.type === 'system' && d.subtype === 'init') return [{
     kind: 'session.started',
     sessionRef: str(d.session_id)

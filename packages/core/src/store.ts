@@ -19,6 +19,9 @@ export interface RunContext {
   gates?: GateCommand[];
   plan?: string;
   feedback?: string;
+  feedbackRound?: number;
+  sessionStartEpoch?: number;
+  publishedSha?: string;
   delivery?: DeliverySummary;
   ownerPid?: number;
 }
@@ -89,6 +92,9 @@ export class Store {
   list<K extends keyof Rows>(table: K, runId?: string): Rows[K][] {
     return this.db.prepare('SELECT data FROM ' + table + (runId ? ' WHERE runId=?' : '') + ' ORDER BY rowid').all(...(runId ? [runId] : [])).map(r => JSON.parse(String(r.data)));
   }
+  truncateChat(runId: string, afterId?: string) {
+    this.db.prepare('DELETE FROM chat_messages WHERE runId=? AND rowid > COALESCE((SELECT rowid FROM chat_messages WHERE id=?), 0)').run(runId, afterId ?? null);
+  }
   setContext(id: string, c: RunContext) {
     this.db.prepare('INSERT INTO contexts VALUES(?,?) ON CONFLICT(runId) DO UPDATE SET data=excluded.data').run(id, JSON.stringify(c));
   }
@@ -117,6 +123,7 @@ export class Store {
   snapshot(id: string): RunDetailSnapshot {
     return {
       run: this.get('runs', id),
+      messages: this.list('chat_messages', id),
       steps: this.list('steps', id),
       attempts: this.list('attempts', id),
       verdicts: this.list('verdicts', id),

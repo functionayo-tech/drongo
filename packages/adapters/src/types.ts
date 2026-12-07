@@ -13,7 +13,6 @@ export interface AttemptInput {
   cwd: string;
   prompt: string;
   instructions?: string;
-  instructionFile?: string;
   sessionRef?: string;
   outputSchema?: string;
   signal?: AbortSignal;

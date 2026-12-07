@@ -22,6 +22,7 @@ import type {
 
 export interface RunDetailSnapshot {
   run: Run;
+  messages: BossChatMessage[];
   steps: Step[];
   attempts: Attempt[];
   verdicts: Verdict[];
@@ -71,6 +72,11 @@ export interface CreateRunRequest {
   intent: string;
   autoApprove?: boolean;
   dryRun?: boolean;
+}
+
+export interface EditPromptRequest {
+  prompt: string;
+  autoApprove?: boolean;
 }
 
 export interface VerifyAgentRequest {

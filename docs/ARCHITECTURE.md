@@ -18,7 +18,7 @@ Drongo is a **vendor-neutral, local-first multi-agent coding orchestrator and vi
 ## 3. Built-in MVP Adapters
 
 1. **Codex CLI (`codex`)**: `codex exec --json` + explicit `codex exec resume <thread_id>`.
-2. **Claude Code CLI (`claude`)**: `claude -p --output-format stream-json --verbose` + `--append-system-prompt-file` + `--resume <session_id>`.
+2. **Claude Code CLI (`claude`)**: `claude -p --output-format stream-json --verbose` with `--append-system-prompt <rules>` and optional `--resume <session_id>`. Rules over 16,000 characters precede the task on stdin.
 3. **Antigravity CLI (`agy`)**: `agy --add-dir <abs-worktree> --output-format stream-json -p <prompt>`.
 4. **Gemini CLI (`gemini`)**: `gemini --output-format stream-json --prompt <prompt>` + `--resume <session_id>`.
 5. **OpenAI-Compatible HTTP API (`openai-http`)**: OpenAI, DeepSeek, OpenRouter, Ollama, and **Magpie** local gateway.

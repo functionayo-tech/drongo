@@ -105,6 +105,24 @@ export class WorktreeManager {
       throw error;
     }
   }
+  rewind(work: Workspace, revision?: string): Workspace {
+    const path = this.path(work.id);
+    const recreated = existsSync(path) ? undefined : this.create(work.id);
+    try {
+      if (recreated) {
+        if (work.copy && !revision) return recreated;
+        if (recreated.copy) git(path, ['fetch', '--no-tags', this.root, revision ?? work.baseSha]);
+        work = { ...recreated, baseSha: work.baseSha };
+      }
+      if (canonicalPath(git(path, ['rev-parse', '--show-toplevel']).trim()) !== canonicalPath(path)) throw new Error('Invalid run workspace');
+      git(path, ['checkout', '--detach', '--force', revision ?? work.baseSha]);
+      git(path, ['clean', '-fdx']);
+      return work;
+    } catch (error) {
+      if (recreated) this.cleanup(recreated);
+      throw error;
+    }
+  }
   changes(work: Workspace, revision?: string): FileDiffStat[] {
     const cwd = this.path(work.id);
     if (!revision) git(cwd, ['add', '-A']);

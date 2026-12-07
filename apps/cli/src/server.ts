@@ -5,7 +5,7 @@ import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkedPath } from '@drongo/runtime';
 import { DrongoOrchestrator, ProjectRegistry } from '@drongo/core';
-import type { AgentEvent, ArchiveRunRequest, BootstrapResponse, InstructionScope, RegisterProjectRequest, RenameProjectRequest, RoleKind } from '@drongo/protocol';
+import type { AgentEvent, ArchiveRunRequest, BootstrapResponse, EditPromptRequest, InstructionScope, RegisterProjectRequest, RenameProjectRequest, RoleKind } from '@drongo/protocol';
 
 const studio = process.env.DRONGO_STUDIO_DIR || fileURLToPath(new URL('../../studio/dist/', import.meta.url));
 const types: Record<string, string> = {
@@ -200,6 +200,9 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
             value = o.approveRun(id);
           } else if (method === 'POST' && action === 'cancel') {
             value = o.cancelRun(id);
+          } else if (method === 'POST' && action === 'edit-prompt') {
+            const body = (await json(req)) as EditPromptRequest;
+            value = await o.editLastPrompt(id, body.prompt, body.autoApprove);
           } else if (method === 'POST' && action === 'deliver') {
             value = o.deliverRun(id, await json(req));
           } else if (method === 'POST' && action === 'archive') {

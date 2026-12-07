@@ -3,6 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { matchesGlob } from 'node:path';
 import type { AgentProfile, CompiledInstructionsManifest, InstructionFileResponse, InstructionLayer, InstructionScope, InstructionTreeNode, Mandate, PermissionSummary, RoleKind, SaveInstructionRequest } from '@drongo/protocol';
 import { checkedPath, nativeFiles, safeId } from '@drongo/runtime';
+import { claudePromptArgLimit } from '@drongo/adapters';
 import { atomicWrite, globalConfigDir, roles } from './config.js';
 export const hash = (content: string) => createHash('sha256').update(content).digest('hex');
 export const forbidden = [...nativeFiles, ...nativeFiles.map(n => '**/' + n), '.drongo/**', '**/.env*', '.git/**'];
@@ -97,7 +98,7 @@ export class InstructionEngine {
   compile(profile: AgentProfile, role: RoleKind, mandate?: Mandate): CompiledInstructionsManifest {
     if (!roles.includes(role)) throw new Error('Invalid role');
     const mode = ({
-      claude: 'append-file',
+      claude: 'system-prompt',
       codex: 'stdin',
       'openai-http': 'system-prompt',
       antigravity: 'system-prompt',
@@ -148,6 +149,9 @@ export class InstructionEngine {
       forbiddenPaths: mandate.forbiddenPaths
     }, conflicts, 'Runtime Mandate');
     const effectivePrompt = [...layers.filter(l => l.content).map(l => '## ' + l.label + '\n' + l.content), 'Effective permissions: ' + JSON.stringify(p)].join('\n\n');
+    if (profile.adapter === 'claude' && effectivePrompt.length > claudePromptArgLimit) {
+      for (const layer of layers) layer.injectionMode = 'stdin';
+    }
     return {
       profileId: profile.id,
       role,

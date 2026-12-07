@@ -3,6 +3,7 @@ import type {
   CreateRunRequest,
   DeliverRunRequest,
   DrongoConfig,
+  EditPromptRequest,
   InstructionFileResponse,
   InstructionScope,
   PreviewInstructionsResponse,
@@ -92,6 +93,11 @@ export const studioApi = {
     }),
   getRun: (runId: string) =>
     request<RunDetailSnapshot>(`/api/runs/${encodeURIComponent(runId)}`),
+  editLastPrompt: (runId: string, req: EditPromptRequest) =>
+    request<RunDetailSnapshot>(`/api/runs/${encodeURIComponent(runId)}/edit-prompt`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
   approveRun: (runId: string) =>
     request<RunDetailSnapshot>(
       `/api/runs/${encodeURIComponent(runId)}/approve`,

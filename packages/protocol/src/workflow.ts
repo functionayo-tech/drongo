@@ -79,6 +79,8 @@ export interface Run {
   baseSha: string;
   mandate: Mandate;
   state: RunState;
+  error?: string;
+  pendingCancellation?: 'cancel' | 'edit-prompt';
   archived?: boolean;
   reworkRound: number;
   leaseEpoch: number;

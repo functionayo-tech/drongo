@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, matchesGlob } from 'node:path';
-import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
+import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
 import { adapters, collectLiveQuotas, runDoctor, unquote, verifyAgentProfile } from '@drongo/adapters';
 import type { AttemptInput, AttemptResult, QuotaProbeOptions } from '@drongo/adapters';
 import { checkedPath, GateRunner, git, WorktreeManager } from '@drongo/runtime';
@@ -28,6 +28,7 @@ export interface OrchestratorOptions {
 }
 const now = () => new Date().toISOString();
 const terminal = ['succeeded', 'failed', 'cancelled'];
+const inFlight: Run['state'][] = ['queued', 'planning', 'executing', 'verifying', 'integrating'];
 const simulated: AgentProfile = {
   id: 'dry-run', name: 'Dry run', adapter: 'codex', model: 'simulated',
   enabled: true, roles, specialties: [], costTier: 'free-local'
@@ -303,7 +304,7 @@ export class DrongoOrchestrator {
         version: current.version + 1
       };
       this.store.put('runs', run);
-      if (expected) this.store.setContext(id, {
+      if (expected && state !== 'cancelled') this.store.setContext(id, {
         ...this.store.context(id),
         ownerPid: process.pid
       });
@@ -331,11 +332,11 @@ export class DrongoOrchestrator {
       controller.signal.throwIfAborted();
       return fn(controller.signal);
     }).catch(error => {
-      if (this.store.get('runs', id).state !== 'cancelled') {
+      if (!controller.signal.aborted && this.store.get('runs', id).state !== 'cancelled') {
         this.event(id, 'error', {
           summary: String(error)
         });
-        this.state(id, 'failed');
+        this.state(id, 'failed', { error: error instanceof Error ? error.message : String(error) });
       }
     }).finally(() => {
       clearInterval(monitor);
@@ -428,23 +429,95 @@ export class DrongoOrchestrator {
     });
     this.launch(id, async signal => {
       this.state(id, 'planning');
-      const ctx = this.store.context(id);
-      const plan = await this.trees.inspect(work, work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, 'Write an implementation plan for:\n' + req.intent, [], signal));
-      signal.throwIfAborted();
-      if (!plan.result.ok) throw new Error(plan.result.text);
-      ctx.plan = plan.result.text;
-      this.store.setContext(id, ctx);
-      this.chat(id, 'commander', ctx.plan);
-      if (req.autoApprove ?? this.config.features.autoApprovePlan) {
-        await this.execute(id, ctx, signal);
-      } else {
-        this.store.setContext(id, {
-          ...ctx,
-          ownerPid: undefined
-        });
-        this.state(id, 'awaiting_approval');
-      }
+      await this.plan(id, req.intent, req.autoApprove, signal);
     });
+    return this.getRun(id);
+  }
+  private async plan(id: string, intent: string, autoApprove: boolean | undefined, signal: AbortSignal) {
+    const ctx = this.store.context(id);
+    const plan = await this.trees.inspect(ctx.work, ctx.work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, 'Write an implementation plan for:\n' + intent, [], signal));
+    signal.throwIfAborted();
+    if (!plan.result.ok) throw new Error(plan.result.text);
+    ctx.plan = plan.result.text;
+    this.store.setContext(id, ctx);
+    this.chat(id, 'commander', ctx.plan);
+    if (autoApprove ?? this.config.features.autoApprovePlan) {
+      await this.execute(id, ctx, signal);
+    } else {
+      this.store.setContext(id, { ...ctx, ownerPid: undefined });
+      this.state(id, 'awaiting_approval');
+    }
+  }
+  async editLastPrompt(id: string, prompt: string, autoApprove?: boolean): Promise<RunDetailSnapshot> {
+    if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A non-empty prompt is required');
+    if (autoApprove !== undefined && typeof autoApprove !== 'boolean') throw new Error('Invalid autoApprove flag');
+    prompt = prompt.trim();
+    const current = this.store.get('runs', id);
+    const job = this.jobs.get(id);
+    if (inFlight.includes(current.state)) {
+      this.state(id, 'cancelled', { pendingCancellation: 'edit-prompt' }, inFlight);
+    }
+    if (job) {
+      job.controller.abort();
+      await job.done;
+    } else {
+      // A CLI process can own this worktree. Its finalizer acknowledges the stop.
+      const deadline = Date.now() + 5000;
+      while (this.store.get('runs', id).pendingCancellation) {
+        const owner = this.store.context(id).ownerPid;
+        if (owner) {
+          try { process.kill(owner, 0); } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ESRCH') break;
+            throw error;
+          }
+        }
+        if (Date.now() >= deadline) throw new Error('The previous run is still stopping');
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }
+    const ctx = this.store.transaction(() => {
+      const run = this.store.get('runs', id);
+      const context = this.store.context(id);
+      if (inFlight.includes(run.state) || (context.sessionStartEpoch ?? 0) > current.leaseEpoch) throw new Error('Another request already restarted this run');
+      const users = this.store.list('chat_messages', id).filter(m => m.role === 'user');
+      const last = users.at(-1);
+      const revision = users.length >= 2 && context.delivery ? last?.deliverySummary ?? context.delivery : undefined;
+      const ticket = this.store.get('tickets', run.ticketId);
+      const updatedAt = now();
+      context.publishedSha ??= context.delivery?.candidateSha;
+      context.work = this.trees.rewind(context.work, revision?.candidateSha ?? (context.publishedSha ? run.baseSha : undefined));
+      context.sessionStartEpoch = run.leaseEpoch + 1;
+      context.ownerPid = process.pid;
+      context.feedback = revision ? prompt : undefined;
+      context.delivery = revision && { ...revision, deliveredAction: 'rework-requested' };
+      run.reworkRound = revision ? context.feedbackRound ?? run.reworkRound : 0;
+      if (!revision) {
+        context.plan = undefined;
+        ticket.intent = prompt;
+        run.intent = prompt;
+        run.title = prompt.slice(0, 60);
+        const { hash: oldHash, ...body } = run.mandate;
+        body.goal = prompt;
+        body.criteria = body.criteria.map(c => c.id === 'AC-1' ? { ...c, description: prompt } : c);
+        run.mandate = { ...body, hash: hash(JSON.stringify(body)) };
+      }
+      this.store.setContext(id, context);
+      this.store.put('runs', {
+        ...run, baseSha: context.work.baseSha, state: revision ? 'executing' : 'planning',
+        error: undefined, pendingCancellation: undefined, leaseEpoch: context.sessionStartEpoch,
+        version: run.version + 1, updatedAt
+      });
+      this.store.put('tickets', { ...ticket, status: 'active', version: ticket.version + 1, updatedAt });
+      this.store.truncateChat(id, last?.id);
+      this.store.put('chat_messages', {
+        id: last?.id ?? randomUUID(), runId: id, role: 'user', createdAt: last?.createdAt ?? updatedAt,
+        content: prompt, deliverySummary: revision
+      });
+      return context;
+    });
+    const state = ctx.delivery ? 'executing' : 'planning';
+    this.event(id, 'state.changed', { state });
+    this.launch(id, signal => ctx.delivery ? this.execute(id, ctx, signal) : this.plan(id, prompt, autoApprove, signal));
     return this.getRun(id);
   }
   approveRun(id: string) {
@@ -461,14 +534,20 @@ export class DrongoOrchestrator {
     const run = this.store.get('runs', id);
     if (!terminal.includes(run.state)) {
       this.jobs.get(id)?.controller.abort();
-      this.state(id, 'cancelled');
+      this.state(id, 'cancelled', { pendingCancellation: 'cancel' });
       if (!this.jobs.has(id) && ['paused', 'awaiting_approval'].includes(run.state)) this.cleanupCancelled(id);
     }
     return this.getRun(id);
   }
   private cleanupCancelled(id: string) {
-    const ctx = this.store.context(id);
-    if (!ctx.delivery && existsSync(ctx.work.path)) this.trees.cleanup(ctx.work);
+    this.store.transaction(() => {
+      const run = this.store.get('runs', id);
+      if (run.state !== 'cancelled') return;
+      const ctx = this.store.context(id);
+      if (run.pendingCancellation !== 'edit-prompt' && !ctx.delivery && !ctx.publishedSha && existsSync(ctx.work.path)) this.trees.cleanup(ctx.work);
+      this.store.setContext(id, { ...ctx, ownerPid: undefined });
+      this.store.put('runs', { ...run, pendingCancellation: undefined });
+    });
   }
   private commands(dry: boolean, cwd: string) {
     return this.options.gates ?? (dry ? [{
@@ -525,6 +604,7 @@ export class DrongoOrchestrator {
       workspacePath: cwd
     };
     this.store.transaction(() => {
+      if (this.store.get('runs', id).state === 'cancelled') throw new Error('Run cancelled');
       this.store.put('runs', {
         ...run,
         leaseEpoch: attempt.leaseEpoch,
@@ -553,7 +633,7 @@ export class DrongoOrchestrator {
         }
         prompt += '\nRepository excerpts:\n' + sample;
       }
-      const previous = role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter) ? this.store.list('attempts', id).findLast(a => a.profileId === profile.id && a.workspacePath === cwd && !!a.sessionRef) : undefined;
+      const previous = role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter) ? this.store.list('attempts', id).findLast(a => a.leaseEpoch >= (ctx.sessionStartEpoch ?? 0) && a.profileId === profile.id && a.workspacePath === cwd && !!a.sessionRef) : undefined;
       result = await exec({
         profile,
         role,
@@ -736,7 +816,8 @@ export class DrongoOrchestrator {
       }, review.attempt);
       if (pass) {
         this.state(id, 'integrating');
-        const resultBranch = this.trees.publish(work, sha, ctx.delivery?.candidateSha);
+        const resultBranch = this.trees.publish(work, sha, ctx.publishedSha ?? ctx.delivery?.candidateSha);
+        ctx.publishedSha = sha;
         ctx.delivery = {
           runId: id,
           resultBranch,
@@ -785,11 +866,13 @@ export class DrongoOrchestrator {
       if (req.action === 'merge') this.trees.merge(context.work, delivery.candidateSha);
       if (req.action === 'rework') {
         context.feedback = req.feedback ?? 'Revise the candidate';
+        context.feedbackRound = run.reworkRound + 1;
+        this.chat(id, 'user', context.feedback);
         context.ownerPid = process.pid;
         this.store.put('runs', {
           ...run,
           state: 'queued',
-          reworkRound: run.reworkRound + 1,
+          reworkRound: context.feedbackRound,
           version: run.version + 1,
           updatedAt: now()
         });

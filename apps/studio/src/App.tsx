@@ -6,6 +6,7 @@ import {
   type DrongoConfig,
   type InstructionTreeNode,
   type RoleKind,
+  type RunDetailSnapshot,
 } from '@drongo/protocol';
 import {
   Archive,
@@ -187,18 +188,24 @@ export default function App() {
     };
   }, []);
 
+  const liveRunId = !demoMode && data?.runs.find(r => r.id === data.activeRun?.run.id)?.id;
+  const updateRun = (snap: RunDetailSnapshot) => {
+    setData(prev => {
+      if (!prev || prev.activeRun?.run.id !== snap.run.id || prev.activeRun.run.version > snap.run.version) return prev;
+      return { ...prev, activeRun: snap, runs: prev.runs.map(r => r.id === snap.run.id ? snap.run : r) };
+    });
+  };
+
   // Subscribe to SSE updates for active run
   useEffect(() => {
-    if (demoMode || !data?.activeRun?.run.id) return;
-    const runId = data.activeRun.run.id;
+    if (!liveRunId) return;
+    const runId = liveRunId;
     const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
     es.onmessage = () => {
-      void studioApi.getRun(runId).then((snap) => {
-        setData((prev) => (prev ? { ...prev, activeRun: snap } : prev));
-      });
+      void studioApi.getRun(runId).then(updateRun).catch(() => {});
     };
     return () => es.close();
-  }, [demoMode, data?.activeRun?.run.id]);
+  }, [liveRunId]);
 
   if (!data) {
     return (
@@ -413,6 +420,20 @@ export default function App() {
       setData({ ...fresh, activeRun: snap });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEditLastPrompt = async (runId: string, prompt: string) => {
+    setBusy(true);
+    try {
+      updateRun(await studioApi.editLastPrompt(runId, { prompt, autoApprove: data.config.features.autoApprovePlan }));
+      showToast(t('promptResent'));
+      return true;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -992,7 +1013,8 @@ export default function App() {
 
         <main className="stage-body">
           <StudioWorkspace
-            messages={data.chatMessages}
+            key={data.activeRun?.run.id ?? data.projectId}
+            messages={data.activeRun?.messages ?? []}
             activeRun={data.activeRun}
             usageSummary={data.usageSummary}
             quotas={data.quotas}
@@ -1010,6 +1032,7 @@ export default function App() {
             }
             onOpenUsageDrawer={() => setDrawer('usage')}
             onSubmitIntent={handleSubmitIntent}
+            onEditLastPrompt={liveRunId ? handleEditLastPrompt : undefined}
             onApproveRun={handleApproveRun}
             onCancelRun={handleCancelRun}
             onDeliverRun={handleDeliverRun}
