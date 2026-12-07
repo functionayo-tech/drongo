@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   countRuns,
   createGoldenReplayFixture,
@@ -108,6 +108,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [models, setModels] = useState<DiscoveredModels | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
 
@@ -166,9 +167,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [drawer, displayMenuOpen]);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 2600);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 2600);
   };
 
   useEffect(() => {
@@ -210,6 +221,25 @@ export default function App() {
     };
     return () => es.close();
   }, [liveRunId]);
+
+  const handleRefreshModels = useCallback(async (force = false) => {
+    if (demoMode) return;
+    setLoadingModels(true);
+    try {
+      const discovered = await studioApi.getModels(force);
+      setModels(discovered);
+    } catch {
+      // keep existing model suggestions
+    } finally {
+      setLoadingModels(false);
+    }
+  }, [demoMode]);
+
+  useEffect(() => {
+    if (drawer === 'team' && !demoMode) {
+      void handleRefreshModels(false);
+    }
+  }, [drawer, demoMode, handleRefreshModels]);
 
   if (!data) {
     return (
@@ -368,25 +398,6 @@ export default function App() {
     setData((prev) => (prev ? { ...prev, config: saved } : prev));
     showToast(t('toastConfigSaved'));
   };
-
-  const handleRefreshModels = async (force = false) => {
-    if (demoMode) return;
-    setLoadingModels(true);
-    try {
-      const discovered = await studioApi.getModels(force);
-      setModels(discovered);
-    } catch {
-      // keep existing model suggestions
-    } finally {
-      setLoadingModels(false);
-    }
-  };
-
-  useEffect(() => {
-    if (drawer === 'team' && !demoMode) {
-      void handleRefreshModels(false);
-    }
-  }, [drawer, demoMode]);
 
   const handleRefreshDoctor = async () => {
     if (demoMode) return;
