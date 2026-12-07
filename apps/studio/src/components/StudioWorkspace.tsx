@@ -1,0 +1,677 @@
+import React, { useMemo, useState } from 'react';
+import type {
+  BossChatMessage,
+  DeliverySummary,
+  QuotaWindow,
+  RunDetailSnapshot,
+  Step,
+  UsageSummary,
+} from '@drongo/protocol';
+import {
+  ArrowUp,
+  CheckCircle2,
+  Cpu,
+  FileDiff,
+  GitBranch,
+  GitCommitHorizontal,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  Terminal,
+  Workflow,
+  XCircle,
+} from 'lucide-react';
+import type { MessageKey } from '../i18n';
+import { WorkflowGraph } from './WorkflowGraph';
+
+interface StudioWorkspaceProps {
+  messages: BossChatMessage[];
+  activeRun?: RunDetailSnapshot;
+  usageSummary: UsageSummary;
+  quotas: QuotaWindow[];
+  showUsageInInspector: boolean;
+  showContextStrip: boolean;
+  inspectorOpen: boolean;
+  autoApprovePlan: boolean;
+  onToggleAutoApprove: (next: boolean) => void;
+  onOpenUsageDrawer: () => void;
+  onSubmitIntent: (intent: string) => Promise<void>;
+  onApproveRun: (runId: string) => Promise<void>;
+  onCancelRun: (runId: string) => Promise<void>;
+  onDeliverRun: (
+    runId: string,
+    action: 'merge' | 'keep-branch' | 'rework',
+    feedback?: string
+  ) => Promise<void>;
+  busy: boolean;
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string;
+}
+
+function formatRoutingReason(raw?: string): string {
+  if (!raw) return '';
+  if (!raw.includes('role=') || !raw.includes('verify=')) return raw;
+  const parts = Object.fromEntries(
+    raw.split(/\s+/).map((kv) => kv.split('='))
+  );
+  const items: string[] = [];
+  if (parts.role) items.push(`Role: ${parts.role}`);
+  if (parts.verify && parts.verify !== '0') items.push(`Verify +${parts.verify}`);
+  if (parts.specialty && parts.specialty !== '0') items.push(`Specialty +${parts.specialty}`);
+  if (parts.cost && parts.cost !== '0') items.push(`Cost priority +${parts.cost}`);
+  if (parts.default && parts.default !== '0') items.push('Default binding');
+  return items.length ? items.join(' · ') : raw;
+}
+
+type AuxTab = 'flow' | 'diff' | 'audit';
+
+function dotClass(state: Step['state']) {
+  if (state === 'succeeded') return 'pass';
+  if (state === 'running') return 'running';
+  if (state === 'failed') return 'fail';
+  if (state === 'retry_wait') return 'warning';
+  return '';
+}
+
+function fmtTokens(n?: number): string {
+  if (!n) return '0';
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
+  return String(n);
+}
+
+function renderDiff(diff: string) {
+  return diff.split('\n').map((line, i) => {
+    const cls =
+      line.startsWith('+') && !line.startsWith('+++')
+        ? 'diff-add'
+        : line.startsWith('-') && !line.startsWith('---')
+          ? 'diff-del'
+          : line.startsWith('@@')
+            ? 'diff-hunk'
+            : '';
+    return (
+      <div key={i} className={cls}>
+        {line || ' '}
+      </div>
+    );
+  });
+}
+
+function DeliverySheet({
+  delivery,
+  busy,
+  onDeliver,
+  onOpenDiffTab,
+  t,
+}: {
+  delivery: DeliverySummary;
+  busy: boolean;
+  onDeliver: (action: 'merge' | 'keep-branch' | 'rework', feedback?: string) => void;
+  onOpenDiffTab: () => void;
+  t: StudioWorkspaceProps['t'];
+}) {
+  return (
+    <div className="delivery-sheet">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+          <ShieldCheck size={15} color="var(--emerald)" />
+          <span>{t('deliveryPassed')}</span>
+        </div>
+        <span className="badge pass mono">
+          <GitBranch size={11} /> {delivery.resultBranch}
+        </span>
+      </div>
+
+      <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+        {delivery.verdict.summary}
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        {delivery.verdict.gateResults.map((g) => (
+          <span key={g.gateId} className={`badge ${g.passed ? 'pass' : 'fail'}`}>
+            {g.passed ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
+            {g.gateId} · {g.durationMs}ms
+          </span>
+        ))}
+        <span className="badge">
+          {t('filesChanged', { count: delivery.filesChanged.length })}
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, paddingTop: 2 }}>
+        <button
+          className="btn btn-emerald btn-xs"
+          disabled={busy || delivery.deliveredAction === 'merged'}
+          onClick={() => onDeliver('merge')}
+        >
+          <CheckCircle2 size={13} />
+          {delivery.deliveredAction === 'merged' ? t('actionMerged') : t('actionMerge')}
+        </button>
+        <button
+          className="btn btn-xs"
+          disabled={busy}
+          onClick={() => onDeliver('keep-branch')}
+        >
+          <GitBranch size={12} /> {t('actionKeepBranch')}
+        </button>
+        <button
+          className="btn btn-xs"
+          disabled={busy}
+          onClick={() => onDeliver('rework', 'Please tighten edge-case tests and re-verify.')}
+        >
+          <RotateCcw size={12} /> {t('actionRework')}
+        </button>
+        <button className="btn btn-ghost btn-xs" onClick={onOpenDiffTab}>
+          <FileDiff size={12} /> {t('showDiff')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
+  messages,
+  activeRun,
+  usageSummary,
+  quotas,
+  showUsageInInspector,
+  showContextStrip,
+  inspectorOpen,
+  autoApprovePlan,
+  onToggleAutoApprove,
+  onOpenUsageDrawer,
+  onSubmitIntent,
+  onApproveRun,
+  onCancelRun,
+  onDeliverRun,
+  busy,
+  t,
+}) => {
+  const [draft, setDraft] = useState('');
+  const [auxTab, setAuxTab] = useState<AuxTab>('flow');
+  const [selectedStepId, setSelectedStepId] = useState<string | undefined>(undefined);
+
+  const steps = activeRun?.steps ?? [];
+  const selectedStep = useMemo(
+    () => steps.find((s) => s.id === selectedStepId) ?? steps[steps.length - 1],
+    [steps, selectedStepId]
+  );
+
+  const stepAttempts = useMemo(
+    () =>
+      (activeRun?.attempts ?? []).filter(
+        (a) => selectedStep && a.stepId === selectedStep.id
+      ),
+    [activeRun, selectedStep]
+  );
+
+  const stepVerdicts = useMemo(
+    () =>
+      (activeRun?.verdicts ?? []).filter(
+        (v) => selectedStep && v.stepId === selectedStep.id
+      ),
+    [activeRun, selectedStep]
+  );
+
+  const handleSend = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || busy) return;
+    setDraft('');
+    await onSubmitIntent(trimmed);
+  };
+
+  return (
+    <div className={`workspace-split ${inspectorOpen ? '' : 'inspector-hidden'}`}>
+      {/* Center Thread Column */}
+      <section className="thread-column">
+        {/* Active Agent Context Window Strip (toggleable) */}
+        {showContextStrip && steps.length > 0 && (
+          <div className="context-strip">
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                color: 'var(--ink-muted)',
+                textTransform: 'uppercase',
+                letterSpacing: '0.04em',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                flexShrink: 0,
+              }}
+            >
+              <Cpu size={12} /> {t('contextUsageLabel')}
+            </span>
+            {steps.map((s) => {
+              const used = s.contextUsedTokens ?? 0;
+              const limit = s.contextLimitTokens ?? 200_000;
+              const pct = Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
+              const fillCls = pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : '';
+              return (
+                <button
+                  key={s.id}
+                  className={`agent-ctx-pill ${selectedStep?.id === s.id ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedStepId(s.id);
+                    setAuxTab('flow');
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 550 }}>
+                      <span className={`dot ${dotClass(s.state)}`} />
+                      {s.assignedAdapter ?? s.role}
+                      {s.specialty ? ` · ${s.specialty}` : ''}
+                    </span>
+                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
+                      {pct}%
+                    </span>
+                  </div>
+                  <div className="ctx-bar-track">
+                    <div className={`ctx-bar-fill ${fillCls}`} style={{ width: `${Math.max(used > 0 ? 4 : 0, pct)}%` }} />
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>{fmtTokens(used)} / {fmtTokens(limit)}</span>
+                    {s.revision > 1 && <span style={{ color: 'var(--amber)' }}>v{s.revision}</span>}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="thread-scroll">
+          <div className="thread-inner">
+            {messages.length === 0 ? (
+              <div className="empty-hero">
+                <div className="brand-glyph" style={{ width: 38, height: 38, fontSize: 18, borderRadius: 11 }}>
+                  D
+                </div>
+                <h2>{t('emptyTitle')}</h2>
+                <p>{t('emptyDesc')}</p>
+              </div>
+            ) : (
+              messages.map((msg) => (
+                <div key={msg.id} className={`msg-row ${msg.role}`}>
+                  <div className="msg-label">
+                    <span>
+                      {msg.role === 'user'
+                        ? t('roleUser')
+                        : msg.role === 'commander'
+                          ? t('roleCommander')
+                          : t('roleSystem')}
+                    </span>
+                    <span className="mono">
+                      {new Date(msg.createdAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
+
+                  {msg.role === 'user' ? (
+                    <div className="msg-user-pill">{msg.content}</div>
+                  ) : (
+                    <div className="msg-assistant-body">
+                      {msg.content}
+                      {msg.deliverySummary && activeRun && (
+                        <DeliverySheet
+                          delivery={msg.deliverySummary}
+                          busy={busy}
+                          onDeliver={(action, feedback) =>
+                            void onDeliverRun(activeRun.run.id, action, feedback)
+                          }
+                          onOpenDiffTab={() => setAuxTab('diff')}
+                          t={t}
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+
+            {activeRun?.run.state === 'awaiting_approval' && (
+              <div className="sheet" style={{ borderColor: 'var(--border-focus)' }}>
+                <div style={{ fontWeight: 600 }}>{t('planReadyTitle')}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                  {t('planReadyDesc', { count: activeRun.steps.length })}
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                  <button
+                    className="btn btn-cta btn-xs"
+                    disabled={busy}
+                    onClick={() => void onApproveRun(activeRun.run.id)}
+                  >
+                    <Play size={12} /> {t('approveAndRun')}
+                  </button>
+                  <button
+                    className="btn btn-xs"
+                    disabled={busy}
+                    onClick={() => void onCancelRun(activeRun.run.id)}
+                  >
+                    {t('cancelRun')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Floating Centered Composer */}
+        <div className="composer-dock">
+          <div className="composer-box">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder={t('composerPlaceholder')}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  void handleSend();
+                }
+              }}
+            />
+            <div className="composer-bar">
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 12,
+                  color: 'var(--ink-muted)',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={autoApprovePlan}
+                  onChange={(e) => onToggleAutoApprove(e.target.checked)}
+                />
+                {t('autoApprove')}
+              </label>
+
+              <button
+                className="btn btn-cta btn-xs"
+                disabled={busy || !draft.trim()}
+                onClick={() => void handleSend()}
+              >
+                <ArrowUp size={13} /> {t('sendTask')}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Right Auxiliary Inspector Pane */}
+      {inspectorOpen && (
+        <aside className="aux-pane">
+          <div className="aux-tabs">
+            <div className="aux-tab-list">
+              <button
+                className={`aux-tab ${auxTab === 'flow' ? 'active' : ''}`}
+                onClick={() => setAuxTab('flow')}
+              >
+                <Workflow size={13} /> {t('tabFlow')}
+              </button>
+              <button
+                className={`aux-tab ${auxTab === 'diff' ? 'active' : ''}`}
+                onClick={() => setAuxTab('diff')}
+              >
+                <FileDiff size={13} /> {t('tabDiff')}
+              </button>
+              <button
+                className={`aux-tab ${auxTab === 'audit' ? 'active' : ''}`}
+                onClick={() => setAuxTab('audit')}
+              >
+                <Terminal size={13} /> {t('tabAudit')}
+              </button>
+            </div>
+            {activeRun && (
+              <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                {activeRun.run.mandate.hash.slice(0, 10)}
+              </span>
+            )}
+          </div>
+
+          <div className="aux-body">
+            {/* Compact Inline Usage & Quota Card (only when user docks Usage in Inspector) */}
+            {showUsageInInspector && (
+              <div
+                className="sheet"
+                style={{ padding: '10px 12px', cursor: 'pointer', flexShrink: 0 }}
+                onClick={onOpenUsageDrawer}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 600 }}>{t('hudUsage')}</span>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                    {fmtTokens(usageSummary.totalInputTokens + usageSummary.totalOutputTokens)} tok · $
+                    {usageSummary.totalCostUsd.toFixed(4)}
+                  </span>
+                </div>
+                {quotas.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                    {quotas.slice(0, 3).map((q) => (
+                      <span key={q.id} className="badge" style={{ fontSize: 10.5 }}>
+                        <span
+                          className={`dot ${
+                            typeof q.remainingPct === 'number'
+                              ? q.remainingPct < 25
+                                ? 'warning'
+                                : 'pass'
+                              : ''
+                          }`}
+                        />
+                        {q.provider.split(' ')[0]}{' '}
+                        {typeof q.remainingPct === 'number' ? `${q.remainingPct}%` : q.windowKind}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!activeRun ? (
+              <div style={{ color: 'var(--ink-muted)', fontSize: 12.5, padding: 12 }}>
+                {t('noActiveRun')}
+              </div>
+            ) : auxTab === 'flow' ? (
+              <>
+                <WorkflowGraph
+                  steps={steps}
+                  gateResults={activeRun.verdicts[activeRun.verdicts.length - 1]?.gateResults}
+                  reworkRound={activeRun.run.reworkRound}
+                  selectedStepId={selectedStep?.id}
+                  onSelectStep={(id) => setSelectedStepId(id)}
+                  t={t}
+                />
+
+                {selectedStep && (
+                  <div className="sheet" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 13.5 }}>{selectedStep.title}</div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 2 }}>
+                          {selectedStep.assignedProfileName} · {selectedStep.assignedModel}
+                        </div>
+                      </div>
+                      <span className={`badge ${selectedStep.role}`}>{selectedStep.role}</span>
+                    </div>
+
+                    {selectedStep.contextLimitTokens && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
+                          <span style={{ color: 'var(--ink-muted)' }}>{t('contextUsageLabel')}</span>
+                          <span className="mono">
+                            {fmtTokens(selectedStep.contextUsedTokens)} / {fmtTokens(selectedStep.contextLimitTokens)} (
+                            {Math.min(
+                              100,
+                              Math.round(
+                                ((selectedStep.contextUsedTokens ?? 0) /
+                                  Math.max(1, selectedStep.contextLimitTokens)) *
+                                  100
+                              )
+                            )}
+                            %)
+                          </span>
+                        </div>
+                        <div className="ctx-bar-track">
+                          <div
+                            className="ctx-bar-fill"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round(
+                                  ((selectedStep.contextUsedTokens ?? 0) /
+                                    Math.max(1, selectedStep.contextLimitTokens)) *
+                                    100
+                                )
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {selectedStep.routingReason && (
+                      <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                        <strong style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>
+                          {t('routingReason')}:
+                        </strong>{' '}
+                        {formatRoutingReason(selectedStep.routingReason)}
+                      </div>
+                    )}
+
+                    {stepAttempts.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
+                          {t('attemptsTitle')}
+                        </div>
+                        {stepAttempts.map((att) => (
+                          <div
+                            key={att.id}
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              border: '1px solid var(--border)',
+                              background: 'var(--bg-elevated)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
+                              <span className="mono" style={{ color: 'var(--ink-muted)' }}>
+                                #{att.ordinal} · epoch {att.leaseEpoch}
+                              </span>
+                              <span className={`badge ${att.outcome === 'succeeded' ? 'pass' : 'fail'}`}>
+                                {att.outcome}
+                              </span>
+                            </div>
+                            {att.summary && (
+                              <div style={{ marginTop: 5, fontSize: 12.5 }}>{att.summary}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {stepVerdicts.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
+                          {t('verdictsTitle')}
+                        </div>
+                        {stepVerdicts.map((v) => (
+                          <div
+                            key={v.id}
+                            style={{
+                              padding: '9px 10px',
+                              borderRadius: 8,
+                              border: `1px solid ${v.decision === 'PASS' ? 'var(--emerald-border)' : 'var(--rose-border)'}`,
+                              background: v.decision === 'PASS' ? 'var(--emerald-bg)' : 'var(--rose-bg)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span className={`badge ${v.decision === 'PASS' ? 'pass' : 'reject'}`}>
+                                {v.decision}
+                              </span>
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                                <GitCommitHorizontal size={11} style={{ verticalAlign: 'middle' }} /> {v.candidateSha}
+                              </span>
+                            </div>
+                            <div style={{ marginTop: 6, fontSize: 12.5 }}>{v.summary}</div>
+                            {v.findings.map((f, idx) => (
+                              <div key={idx} style={{ marginTop: 5, fontSize: 12, color: 'var(--ink-secondary)' }}>
+                                <strong className="mono">[{f.criterionId}]</strong> {f.message}
+                                {f.evidence && (
+                                  <div className="mono" style={{ marginTop: 2, fontSize: 11, color: 'var(--amber)' }}>
+                                    {t('evidencePrefix')}: {f.evidence}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : auxTab === 'diff' ? (
+              activeRun.delivery ? (
+                <>
+                  <div className="sheet" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                        {activeRun.delivery.resultBranch}
+                      </span>
+                      <span className="badge pass">
+                        {t('filesChanged', { count: activeRun.delivery.filesChanged.length })}
+                      </span>
+                    </div>
+                    {activeRun.delivery.filesChanged.map((f) => (
+                      <div
+                        key={f.path}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 12,
+                          padding: '4px 0',
+                          borderBottom: '1px solid var(--border)',
+                        }}
+                      >
+                        <span className="mono">{f.path}</span>
+                        <span className="mono">
+                          <span style={{ color: 'var(--emerald)' }}>+{f.additions}</span>{' '}
+                          <span style={{ color: 'var(--rose)' }}>-{f.deletions}</span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="code-surface">{renderDiff(activeRun.delivery.diffPreview)}</div>
+                </>
+              ) : (
+                <div style={{ color: 'var(--ink-muted)', fontSize: 12.5, padding: 12 }}>
+                  {t('noDiffYet')}
+                </div>
+              )
+            ) : (
+              <div className="code-surface" style={{ flex: 1 }}>
+                {activeRun.events.length === 0 ? (
+                  <span style={{ color: 'var(--ink-muted)' }}>{t('noEventsYet')}</span>
+                ) : (
+                  activeRun.events.map((ev) => (
+                    <div key={ev.seq} style={{ marginBottom: 4 }}>
+                      <span style={{ color: 'var(--ink-muted)' }}>
+                        #{String(ev.seq).padStart(2, '0')}{' '}
+                      </span>
+                      <span style={{ color: 'var(--sky)' }}>[{ev.kind}] </span>
+                      <span style={{ color: 'var(--ink-secondary)' }}>
+                        {JSON.stringify(ev.payload)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+    </div>
+  );
+};

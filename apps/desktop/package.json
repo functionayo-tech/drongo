@@ -1,0 +1,57 @@
+{
+  "name": "@drongo/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Drongo Native Desktop App (Multi-Agent Coding Studio)",
+  "author": "Drongo Contributors",
+  "type": "module",
+  "main": "./main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "prepackage": "node prepare-bundle.mjs",
+    "package": "electron-builder",
+    "package:win": "node prepare-bundle.mjs && electron-builder --win",
+    "package:mac": "node prepare-bundle.mjs && electron-builder --mac",
+    "package:dir": "node prepare-bundle.mjs && electron-builder --dir",
+    "postpackage": "node -e \"const fs=require('fs'),p='release/win-unpacked/Drongo.exe';if(fs.existsSync(p)){const d=new Date();fs.utimesSync(p,d,d);}\""
+  },
+  "dependencies": {
+    "@drongo/core": "*",
+    "drongo": "*"
+  },
+  "devDependencies": {
+    "electron": "35.7.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "dev.drongo.studio",
+    "productName": "Drongo",
+    "electronVersion": "35.7.5",
+    "electronDist": "../../node_modules/electron/dist",
+    "asar": false,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "icon.svg",
+      "app-bundle/**/*"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "hardenedRuntime": false,
+      "target": ["dmg", "zip"]
+    },
+    "win": {
+      "signAndEditExecutable": false,
+      "target": ["dir"]
+    },
+    "linux": {
+      "target": ["AppImage"]
+    }
+  }
+}

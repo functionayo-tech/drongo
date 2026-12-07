@@ -1,0 +1,282 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { request } from 'node:http';
+import type { BootstrapResponse, InstructionFileResponse, PreviewInstructionsResponse, QuotaWindow, RunDetailSnapshot, VerifyAgentResponse } from '@drongo/protocol';
+import { DrongoOrchestrator } from '@drongo/core';
+import { startServer } from './server.js';
+test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'drongo-api-'));
+  const o = await DrongoOrchestrator.open(root, {
+    quotaProbe: { codexSessionsDir: join(root, 'sessions') },
+    globalDir: join(root, 'global'),
+    doctor: {
+      platform: 'test',
+      nodeVersion: process.version,
+      sqliteReady: true,
+      checkedAt: 'now',
+      tools: [{
+        adapter: 'codex',
+        detected: true,
+        label: 'fixture',
+        authHint: 'unknown',
+        executablePath: process.execPath
+      }],
+      warnings: []
+    }
+  });
+  const server = await startServer(o, 0);
+  t.after(async () => {
+    await server.close();
+    await o.close();
+    rmSync(root, {
+      recursive: true,
+      force: true
+    });
+  });
+  const get = (path: string, init?: RequestInit) => fetch(server.url + path, init);
+  assert.deepEqual(await (await get('/api/health')).json(), {
+    ok: true
+  });
+  const badHost = await new Promise<number | undefined>((ok, fail) => {
+    const req = request(server.url + '/api/bootstrap', {
+      headers: {
+        Host: 'outside.example'
+      }
+    }, res => {
+      res.resume();
+      ok(res.statusCode);
+    });
+    req.on('error', fail);
+    req.end();
+  });
+  assert.equal(badHost, 403);
+  const boot = (await (await get('/api/bootstrap')).json()) as BootstrapResponse;
+  assert.equal(boot.projectRoot, root);
+  assert.ok(boot.csrfToken.length >= 32);
+  const headers = {
+    'x-drongo-csrf': boot.csrfToken,
+    'content-type': 'application/json'
+  };
+  assert.equal((await get('/api/quotas/refresh', { method: 'POST' })).status, 403);
+  mkdirSync(join(root, 'sessions'));
+  writeFileSync(join(root, 'sessions', 'new.jsonl'), JSON.stringify({ payload: { type: 'token_count',
+    rate_limits: { primary: { used_percent: 23, resets_at: Date.now() / 1000 + 600 } }
+  } }));
+  const refreshed = await get('/api/quotas/refresh', { method: 'POST', headers });
+  assert.equal(refreshed.status, 200);
+  assert.equal(((await refreshed.json()) as QuotaWindow[])[0].remainingPct, 77);
+  assert.equal(((await (await get('/api/bootstrap')).json()) as BootstrapResponse).quotas[0].remainingPct, 77);
+  assert.equal((await get('/api/runs', {
+    method: 'POST',
+    body: '{}'
+  })).status, 403);
+  const put = await get('/api/instructions/file', {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({
+      scope: 'project-shared',
+      content: 'Project rule'
+    })
+  });
+  assert.equal(((await put.json()) as InstructionFileResponse).content, 'Project rule');
+  assert.equal(((await (await get('/api/instructions/file?scope=project-shared')).json()) as InstructionFileResponse).content, 'Project rule');
+  const preview = (await (await get('/api/instructions/preview?profileId=codex&role=worker')).json()) as PreviewInstructionsResponse;
+  assert.match(preview.manifest.effectivePrompt, /Project rule/);
+  const verify = await get('/api/agents/codex/verify', {
+    method: 'POST',
+    headers,
+    body: '{"role":"worker","live":false}'
+  });
+  assert.equal(((await verify.json()) as VerifyAgentResponse).report.grade, 'degraded');
+  assert.match(await (await get('/nested/studio')).text(), /<html/i);
+  assert.equal((await get('/api/missing')).status, 404);
+  const created = (await (await get('/api/runs', {
+    method: 'POST',
+    headers,
+    body: '{"intent":"Exercise lifecycle","dryRun":true}'
+  })).json()) as RunDetailSnapshot;
+  const id = created.run.id,
+    base = '/api/runs/' + id;
+  await o.waitForRun(id);
+  const ctrl = new AbortController();
+  t.after(() => ctrl.abort());
+  const sse = await get(base + '/events', {
+    headers: {
+      'Last-Event-ID': String(created.events[0].seq)
+    },
+    signal: ctrl.signal
+  });
+  assert.match(sse.headers.get('content-type')!, /event-stream/);
+  const reader = sse.body!.getReader(),
+    decoder = new TextDecoder();
+  let wire = '';
+  async function until(fragment: string) {
+    while (!wire.includes(fragment)) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      wire += decoder.decode(chunk.value, {
+        stream: true
+      });
+    }
+  }
+  await until('awaiting_approval');
+  assert.doesNotMatch(wire, new RegExp('^id: ' + created.events[0].seq + '$', 'm'));
+  assert.equal((await get(base + '/approve', {
+    method: 'POST',
+    headers
+  })).status, 200);
+  await until('delivery.ready');
+  ctrl.abort();
+  const ids = [...wire.matchAll(/^id: (\d+)$/gm)].map(m => Number(m[1]));
+  assert.deepEqual(ids, [...new Set(ids)].sort((a, b) => a - b));
+  const result = (await (await get(base)).json()) as RunDetailSnapshot;
+  assert.equal(result.run.state, 'succeeded');
+  assert.ok(result.steps.some(s => (s.contextUsedTokens ?? 0) > 0 && (s.contextLimitTokens ?? 0) >= 128000));
+  assert.ok(result.attempts.some(a => (a.contextUsedTokens ?? 0) > 0 && (a.contextLimitTokens ?? 0) >= 128000));
+  assert.ok(boot.quotas.length >= 1);
+  assert.equal(((await (await get(base + '/deliver', {
+    method: 'POST',
+    headers,
+    body: '{"action":"keep-branch"}'
+  })).json()) as RunDetailSnapshot).delivery?.deliveredAction, 'kept-branch');
+
+  // Verify strict multi-project isolation
+  const secondRoot = mkdtempSync(join(tmpdir(), 'drongo-api-second-'));
+  t.after(() => rmSync(secondRoot, { recursive: true, force: true }));
+  const switched = (await (await get('/api/projects', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ rootPath: secondRoot, name: 'second-project' })
+  })).json()) as BootstrapResponse;
+  assert.equal(switched.projects.length, 2);
+  assert.equal(switched.runs.length, 0);
+  assert.equal(switched.chatMessages.length, 0);
+
+  const backToFirst = (await (await get('/api/projects/' + encodeURIComponent(boot.projectId) + '/activate', {
+    method: 'POST',
+    headers
+  })).json()) as BootstrapResponse;
+  assert.equal(backToFirst.projectId, boot.projectId);
+  assert.equal(backToFirst.runs.length, 1);
+
+  // Verify run archive / unarchive
+  const archived = (await (await get(base + '/archive', {
+    method: 'POST',
+    headers,
+    body: '{"archived":true}'
+  })).json()) as RunDetailSnapshot;
+  assert.equal(archived.run.archived, true);
+  const unarchived = (await (await get(base + '/archive', {
+    method: 'POST',
+    headers,
+    body: '{"archived":false}'
+  })).json()) as RunDetailSnapshot;
+  assert.equal(unarchived.run.archived, false);
+
+  // Verify project rename & removal (without touching disk directory)
+  const renamed = (await (await get('/api/projects/' + encodeURIComponent(switched.projectId), {
+    method: 'PATCH',
+    headers,
+    body: '{"name":"renamed-second"}'
+  })).json()) as BootstrapResponse;
+  assert.equal(renamed.projects.find(p => p.id === switched.projectId)?.name, 'renamed-second');
+  const removed = (await (await get('/api/projects/' + encodeURIComponent(switched.projectId), {
+    method: 'DELETE',
+    headers
+  })).json()) as BootstrapResponse;
+  assert.equal(removed.projects.length, 1);
+  assert.equal(removed.projectId, boot.projectId);
+});
+
+test('agent CLI commands and stdio MCP use project configuration and clean JSON stdout', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-agent-cli-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, '.drongo'));
+  writeFileSync(join(cwd, '.drongo/config.json'), JSON.stringify({
+    version: 1, projectName: 'CLI fixture', defaultCommanderId: 'fixture', defaultVerifierId: 'fixture',
+    features: { quotaCockpit: true, autoApprovePlan: false, crossModelReview: false, magpieBridge: false },
+    profiles: [{ id: 'fixture', name: 'Fixture', adapter: 'gemini', model: 'test-model', roles: ['commander','worker','verifier'],
+      specialties: ['backend'], costTier: 'subscription', enabled: true }]
+  }));
+  const bin = fileURLToPath(new URL('./bin.js', import.meta.url));
+  const env = { ...process.env, XDG_CONFIG_HOME: cwd, DRONGO_MAGPIE_URL: '', MAGPIE_URL: '' };
+  function cli(args: string[], input = '', status = 0) {
+    const p = spawnSync(process.execPath, [bin, ...args], { cwd, env, input, encoding: 'utf8', timeout: 30000, windowsHide: true });
+    assert.ifError(p.error);
+    assert.equal(p.status, status, p.stderr + p.stdout);
+    return p.stdout.trim().split('\n').filter(Boolean).map(s => JSON.parse(s));
+  }
+  const [quotas] = cli(['agent', 'quotas', '--json']);
+  assert.equal(quotas[0].source, 'drongo-local-ledger');
+  assert.equal(quotas[0].used, 0);
+  assert.equal(existsSync(join(cwd, '.drongo/runtime')), false);
+  const [roster] = cli(['agent', 'roster', '--json']);
+  assert.equal(roster.defaultCommanderId, 'fixture');
+  assert.equal(roster.profiles[0].verify.worker, 'unverified');
+  const [delegate] = cli(['agent', 'delegate', '--role', 'worker', '--specialty', 'backend', '--prompt', '-', '--dry-run', '--json'], 'hello stdin');
+  assert.equal(delegate.ok, true);
+  assert.equal(delegate.profileId, 'fixture');
+  assert.equal(delegate.model, 'test-model');
+  assert.ok(delegate.contextUsedTokens > 0 && delegate.contextLimitTokens >= delegate.contextUsedTokens);
+  assert.ok(Object.hasOwn(delegate, 'usage'));
+  const stream = cli(['agent', 'dispatch', 'dry team workflow', '--dry-run', '--auto-approve', '--stream-json']);
+  const snapshot = stream.pop() as RunDetailSnapshot;
+  assert.equal(snapshot.run.state, 'succeeded');
+  assert.equal(snapshot.delivery?.gatePassed, true);
+  assert.deepEqual(snapshot.steps.map(s => s.kind), ['plan', 'work', 'gate', 'verify']);
+  assert.deepEqual(stream, snapshot.events);
+  assert.equal(cli(['agent', 'status', snapshot.run.id])[0].delivery.candidateSha, snapshot.delivery.candidateSha);
+  assert.equal(cli(['agent', 'deliver', snapshot.run.id, '--action', 'keep-branch'])[0].delivery.deliveredAction, 'kept-branch');
+  cli(['agent', 'delegate', '--role', 'invalid'], '', 2);
+  const rpc = (id: number | undefined, method: string, params?: object) => JSON.stringify({ jsonrpc: '2.0', id, method, params });
+  const replies = cli(['mcp'], [rpc(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } }),
+    rpc(undefined, 'notifications/initialized'), rpc(2, 'tools/list'), rpc(3, 'tools/call', { name: 'drongo_roster' }), rpc(4, 'ping'),
+    rpc(5, 'tools/call', { name: 'drongo_dispatch', arguments: { intent: 'x', autoApprove: 'false' } })
+  ].join('\n') + '\n');
+  assert.deepEqual(replies.map(r => r.id), [1,2,3,4,5]);
+  assert.equal(replies[0].result.protocolVersion, '2025-03-26');
+  assert.deepEqual(replies[1].result.tools.map((t: {name: string}) => t.name).sort(), ['drongo_delegate','drongo_dispatch','drongo_quotas','drongo_roster','drongo_verify']);
+  assert.deepEqual(JSON.parse(replies[2].result.content[0].text), roster);
+  assert.deepEqual(replies[3].result, {});
+  assert.equal(replies[4].error.code, -32602);
+});
+
+test('app starts a loopback service, owns the app window and closes the port on window exit', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-window-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const shim = join(cwd, 'window.cjs');
+  // Replace only the GUI process at the spawn boundary. The CLI and HTTP server run normally.
+  writeFileSync(shim, `
+    const cp = require('node:child_process'), fs = require('node:fs');
+    const spawn = cp.spawn, exists = fs.existsSync;
+    fs.existsSync = path => !String(path).replaceAll('\\\\', '/').endsWith('/desktop/main.mjs') && exists(path);
+    cp.spawn = (cmd, args, opts) => {
+      const app = args.find(a => a.startsWith('--app='));
+      if (!app) return spawn(cmd, args, opts);
+      fs.writeFileSync('args.json', JSON.stringify(args));
+      return spawn(process.execPath, ['-e', "fetch(process.argv[1] + '/api/health').then(r => r.json()).then(v => process.exit(v.ok ? 0 : 1))", app.slice(6)], opts);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  writeFileSync(join(cwd, process.platform === 'win32' ? 'msedge.exe' : 'google-chrome'), '', { mode: 0o700 });
+  const bin = fileURLToPath(new URL('./bin.js', import.meta.url));
+  const p = spawnSync(process.execPath, ['--require', shim, bin, 'app', '--port', '0'], {
+    cwd, encoding: 'utf8', windowsHide: true, timeout: 20000,
+    env: { ...process.env, PATH: cwd + delimiter + process.env.PATH, XDG_CONFIG_HOME: cwd, CODEX_HOME: cwd, CLAUDE_CONFIG_DIR: cwd,
+      DRONGO_MAGPIE_URL: '', MAGPIE_URL: '' }
+  });
+  assert.ifError(p.error);
+  assert.equal(p.status, 0, p.stderr);
+  const url = p.stdout.trim();
+  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const args: string[] = JSON.parse(readFileSync(join(cwd, 'args.json'), 'utf8'));
+  assert.ok(args.includes('--app=' + url));
+  const userDir = args.find(a => a.startsWith('--user-data-dir='))!.slice('--user-data-dir='.length);
+  assert.equal(existsSync(userDir), false);
+  await assert.rejects(fetch(url + '/api/health'));
+});

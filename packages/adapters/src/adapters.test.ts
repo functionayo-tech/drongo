@@ -1,0 +1,386 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AdapterKind, AgentProfile, RoleKind, UsageRecord } from '@drongo/protocol';
+import { adapters, collectLiveQuotas, runDoctor, verifyWithAdapter } from './index.js';
+const profile = (adapter: AdapterKind): AgentProfile => ({
+  id: 'test',
+  name: 'test',
+  adapter,
+  enabled: true,
+  model: 'fixture',
+  roles: ['worker', 'commander', 'verifier'],
+  costTier: 'low',
+  specialties: []
+});
+test('local probes select newest Codex limits and deduplicate recent Claude API messages', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'drongo-quotas-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const codexSessionsDir = join(root, 'sessions'), claudeProjectsDir = join(root, 'projects');
+  const nested = join(codexSessionsDir, '2026', '12');
+  mkdirSync(nested, { recursive: true });
+  mkdirSync(claudeProjectsDir);
+  const now = Date.now();
+  const reset = Math.floor(now / 1000) + 3600;
+  const event = (used: number) => JSON.stringify({ type: 'event_msg', payload: {
+    type: 'token_count', rate_limits: { plan_type: 'pro',
+      primary: { used_percent: used, window_minutes: 300, resets_at: reset },
+      secondary: { used_percent: 120, window_minutes: 10080, resets_at: reset + 86400 }
+    }
+  } });
+  const roll = join(nested, 'rollout.jsonl'), older = join(codexSessionsDir, 'older.jsonl');
+  writeFileSync(older, event(90));
+  utimesSync(older, new Date(now - 60000), new Date(now - 60000));
+  writeFileSync(roll, [event(78), event(12.4), '{"payload":{"type":"token_count","rate_limits":null}}', '{'].join('\n'));
+  const message = (id: string, hours: number, output: number) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(now - hours * 3600000).toISOString(),
+    message: { id, usage: { input_tokens: 4, output_tokens: output, cache_read_input_tokens: 2 } }
+  });
+  const log = join(claudeProjectsDir, 'session.jsonl');
+  writeFileSync(log, [message('a', 1, 1), message('a', 1, 7), message('b', 2, 2), message('x', 6, 25),
+    message('future', -1, 10), JSON.stringify({ type: 'user', timestamp: new Date().toISOString() }), '{'].join('\n'));
+  const options = { codexSessionsDir, claudeProjectsDir };
+  const windows = await collectLiveQuotas([profile('codex'), profile('claude')], [], options);
+  const primary = windows.find(w => w.windowKind === '5h' && w.source === 'codex-sessions-jsonl')!;
+  assert.equal(primary.provider, 'OpenAI Codex (pro)');
+  assert.equal(primary.confidence, 'exact');
+  assert.equal(primary.remainingPct, 88);
+  assert.equal(primary.resetsAt, new Date(reset * 1000).toISOString());
+  assert.equal(windows.find(w => w.windowKind === 'weekly')?.remainingPct, 0);
+  const claude = windows.find(w => w.source === 'claude-local-sessions')!;
+  assert.equal(claude.used, 2);
+  assert.equal(claude.totalTokens, 21);
+  assert.equal(claude.unit, 'requests');
+  assert.equal(claude.confidence, 'estimated');
+  writeFileSync(roll, event(60).replace(String(reset), String(reset - 7200)));
+  writeFileSync(log, message('old', 6, 1));
+  const again = await collectLiveQuotas([profile('codex'), profile('claude')], [], options);
+  assert.equal(again[0].stale, true);
+  assert.equal(again[0].remainingPct, undefined);
+  assert.equal(again.find(w => w.source === 'claude-local-sessions')?.used, 0);
+});
+test('5h ledger counts stay scoped to each pool and survive a failed Magpie refresh', async t => {
+  const remote = { id: 'extra', provider: 'Magpie', poolId: 'bridge', label: 'Credits', unit: 'usd', windowKind: 'credits',
+    used: 5, source: 'magpie', confidence: 'exact', observedAt: new Date().toISOString() };
+  let status = 200;
+  const server = createServer((req, res) => {
+    assert.equal(req.method, 'GET');
+    assert.ok(req.url === '/v1/magpie/quotas' || req.url === '/api/quotas');
+    res.writeHead(status).end(JSON.stringify({ quotas: [null, remote] }));
+  });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const previous = process.env.DRONGO_MAGPIE_URL;
+  process.env.DRONGO_MAGPIE_URL = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DRONGO_MAGPIE_URL;
+    else process.env.DRONGO_MAGPIE_URL = previous;
+    server.close();
+  });
+  const profiles = ['gemini', 'antigravity'].map(adapter => ({ ...profile(adapter as AdapterKind), id: adapter, poolId: adapter + '-pool' }));
+  function usage(p: AgentProfile, hours: number): UsageRecord {
+    return { id: 'u', runId: 'r', profileId: p.id, profileName: p.name, role: 'worker', adapter: p.adapter,
+      actualModel: 'm', confidence: 'exact', inputTokens: 10, outputTokens: 3, observedAt: new Date(Date.now() - hours * 3600000).toISOString() };
+  }
+  const records = [usage(profiles[0], 1), usage(profiles[0], 3), usage(profiles[0], 6), usage(profiles[1], 2)];
+  const windows = await collectLiveQuotas(profiles, records, {
+    antigravityStatuslineFile: join(tmpdir(), 'drongo-no-statusline.json'),
+    antigravityHistoryFile: join(tmpdir(), 'drongo-no-history.jsonl'),
+    antigravityConversationsDir: join(tmpdir(), 'drongo-no-convs'),
+    geminiTmpDir: join(tmpdir(), 'drongo-no-gemtmp'),
+    skipOpenUsage: true
+  });
+  assert.deepEqual(windows.map(w => [w.poolId, w.used, w.totalTokens]), [['gemini-pool', 2, 26], ['antigravity-pool', 1, 13], ['bridge', 5, undefined]]);
+  status = 503;
+  const local = await collectLiveQuotas(profiles, records, {
+    antigravityStatuslineFile: join(tmpdir(), 'drongo-no-statusline.json'),
+    antigravityHistoryFile: join(tmpdir(), 'drongo-no-history.jsonl'),
+    antigravityConversationsDir: join(tmpdir(), 'drongo-no-convs'),
+    geminiTmpDir: join(tmpdir(), 'drongo-no-gemtmp'),
+    skipOpenUsage: true
+  });
+  assert.deepEqual(local.map(w => w.used), [2, 1]);
+});
+test('Antigravity official statusline hook reports exact remaining quota', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'drongo-agy-hook-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const statusFile = join(root, 'antigravity-statusline.json');
+  writeFileSync(statusFile, JSON.stringify({
+    agent_state: 'IDLE',
+    model: { name: 'Gemini 4 Neon', tier: 'Google AI Pro' },
+    quotas: {
+      gemini: {
+        rolling_5h: { remaining_fraction: 0.82, reset_in_seconds: 3600 },
+        weekly_7d: { remaining_fraction: 0.65, reset_in_seconds: 250000 }
+      }
+    },
+    observedAt: new Date().toISOString()
+  }));
+  const windows = await collectLiveQuotas([profile('antigravity')], [], {
+    antigravityStatuslineFile: statusFile,
+    skipOpenUsage: true
+  });
+  assert.equal(windows.length, 2);
+  const w5 = windows.find(w => w.windowKind === '5h')!;
+  const w7 = windows.find(w => w.windowKind === 'weekly')!;
+  assert.equal(w5.provider, 'Antigravity (Google AI Pro)');
+  assert.equal(w5.remainingPct, 82);
+  assert.equal(w5.confidence, 'exact');
+  assert.equal(w5.source, 'agy-statusline-hook');
+  assert.equal(w7.remainingPct, 65);
+  assert.ok(w5.resetsAt && w7.resetsAt);
+
+  // Real agy 1.5.25 singular `quota` map shape with epoch-0 unstarted 3p windows
+  writeFileSync(statusFile, JSON.stringify({
+    model: { id: 'Gemini 4 Neon (High)', display_name: 'Gemini 4 Neon (High)' },
+    quota: {
+      '3p-5h': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+      'gemini-5h': { remaining_fraction: 0.7884656, reset_time: new Date(Date.now() + 7200_000).toISOString(), reset_in_seconds: 7200 },
+      'gemini-weekly': { remaining_fraction: 0.60442615, reset_time: new Date(Date.now() + 500000_000).toISOString(), reset_in_seconds: 500000 }
+    },
+    observedAt: new Date().toISOString()
+  }));
+  const realWindows = await collectLiveQuotas([profile('antigravity')], [], {
+    antigravityStatuslineFile: statusFile,
+    skipOpenUsage: true
+  });
+  assert.equal(realWindows.length, 3);
+  assert.equal(realWindows.find(w => w.id.endsWith('3p-5h'))?.remainingPct, 100);
+  assert.equal(realWindows.find(w => w.id.endsWith('3p-5h'))?.stale, undefined);
+  assert.equal(realWindows.find(w => w.id.endsWith('gemini-5h'))?.remainingPct, 79);
+  assert.equal(realWindows.find(w => w.id.endsWith('gemini-weekly'))?.remainingPct, 60);
+});
+test('all commands preserve literal task and explicit resume identifiers', () => {
+  const input = {
+    profile: profile('codex'),
+    cwd: process.cwd(),
+    prompt: 'task & input',
+    instructions: 'rules',
+    sessionRef: 's1',
+    instructionFile: 'private.md',
+    outputSchema: 'schema.json'
+  };
+  const c = adapters.codex.buildCommand(input);
+  assert.deepEqual(c.args, ['exec', 'resume', 's1', '--json', '--model', 'fixture', '--output-schema', 'schema.json', '-']);
+  assert.match(c.stdin!, /rules\n\ntask/);
+  const a = adapters.claude.buildCommand(input);
+  assert.deepEqual(a.args, ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'fixture', '--append-system-prompt-file', 'private.md', '--resume', 's1']);
+  assert.equal(a.stdin, input.prompt);
+  assert.deepEqual(adapters.antigravity.buildCommand(input).args, ['--add-dir', input.cwd, '--output-format', 'stream-json', '--model', 'fixture', '-p', c.stdin]);
+  assert.deepEqual(adapters.gemini.buildCommand(input).args, ['--output-format', 'stream-json', '--model', 'fixture', '--resume', 's1', '--prompt', c.stdin]);
+  assert.deepEqual(adapters['openai-http'].buildCommand({
+    ...input,
+    profile: {
+      ...profile('openai-http'),
+      endpoint: 'http://localhost:123/v1'
+    }
+  }).args, ['http://localhost:123/v1/chat/completions']);
+});
+test('provider events normalize messages, tools, sessions, failures and usage', () => {
+  const cases: [AdapterKind, object, string][] = [['codex', {
+    type: 'thread.started',
+    thread_id: 'a'
+  }, 'session.started'], ['codex', {
+    type: 'item.completed',
+    item: {
+      type: 'agent_message',
+      text: 'hello'
+    }
+  }, 'message.final'], ['codex', {
+    type: 'turn.failed',
+    error: {
+      message: 'failure'
+    }
+  }, 'error'], ['codex', {
+    type: 'turn.completed',
+    usage: {
+      input_tokens: 2
+    }
+  }, 'usage.recorded'], ['claude', {
+    type: 'system',
+    subtype: 'init'
+  }, 'session.started'], ['claude', {
+    type: 'assistant',
+    message: {
+      content: [{
+        type: 'tool_use'
+      }]
+    }
+  }, 'tool.started'], ['claude', {
+    type: 'result',
+    is_error: true
+  }, 'error'], ['antigravity', {
+    type: 'init'
+  }, 'session.started'], ['antigravity', {
+    type: 'step_update'
+  }, 'message.delta'], ['antigravity', {
+    type: 'result',
+    text: 'ok'
+  }, 'message.final'], ['gemini', {
+    type: 'init'
+  }, 'session.started'], ['gemini', {
+    type: 'message',
+    delta: true
+  }, 'message.delta'], ['gemini', {
+    type: 'tool_use'
+  }, 'tool.started'], ['gemini', {
+    type: 'tool_result'
+  }, 'tool.finished'], ['gemini', {
+    type: 'error'
+  }, 'error'], ['gemini', {
+    type: 'result'
+  }, 'message.final'], ['openai-http', {
+    choices: [{
+      delta: {
+        content: 'hi'
+      }
+    }]
+  }, 'message.delta']];
+  for (const [kind, data, event] of cases) {
+    assert.equal(adapters[kind].parseEventLine(JSON.stringify(data))[0].kind, event);
+  }
+  for (const a of Object.values(adapters)) {
+    assert.deepEqual(a.parseEventLine('diagnostic noise'), []);
+  }
+});
+test('Antigravity subtracts prior session usage', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-agy-'));
+  t.after(() => rmSync(cwd, {
+    recursive: true,
+    force: true
+  }));
+  const file = join(cwd, 'agent.cjs');
+  const adapter = {
+    ...adapters.antigravity
+  };
+  writeFileSync(file, 'console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",conversation_id:"s1",response:"answer",usage:{input_tokens:170,output_tokens:30}}}));');
+  const wrapper = process.platform === 'win32' ? join(cwd, 'agent.cmd') : join(cwd, 'agent');
+  writeFileSync(wrapper, process.platform === 'win32' ? '@"node" "%~dp0\\agent.cjs" %*' : '#!/bin/sh\nexec "' + process.execPath + '" "' + file + '" "$@"\n', {
+    mode: 0o700
+  });
+  const result = await adapter.runAttempt({
+    profile: {
+      ...profile('antigravity'),
+      command: wrapper
+    },
+    cwd,
+    prompt: 'hi',
+    previousUsage: {
+      inputTokens: 100,
+      outputTokens: 20,
+      actualModel: 'm',
+      confidence: 'exact'
+    }
+  });
+  assert.equal(result.usage?.inputTokens, 70);
+  assert.equal(result.usage?.outputTokens, 10);
+  assert.equal(result.sessionRef, 's1');
+  assert.equal(result.text, 'answer');
+});
+test('HTTP POST exact and estimated accounting, configured tariff and role probes', async t => {
+  let content = 'answer',
+    exact = true;
+  const server = createServer(async (req, res) => {
+    if (req.url === '/v1/models') return void res.end('{"data":[]}');
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/v1/chat/completions');
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    assert.equal(body.model, 'fixture');
+    res.end(JSON.stringify({
+      model: 'used-model',
+      choices: [{
+        message: {
+          content
+        }
+      }],
+      usage: exact ? {
+        prompt_tokens: 100,
+        completion_tokens: 10
+      } : undefined
+    }));
+  });
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok));
+  t.after(() => server.close());
+  const p = {
+    ...profile('openai-http'),
+    endpoint: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1'
+  };
+  const a = adapters['openai-http'],
+    input = {
+      profile: p,
+      cwd: process.cwd(),
+      prompt: 'Hello',
+      pricing: {
+        inputPerMillion: 1,
+        outputPerMillion: 2
+      }
+    };
+  const r = await a.runAttempt(input);
+  assert.equal(r.usage?.costUsd, 0.00012);
+  assert.equal(r.usage?.confidence, 'exact');
+  exact = false;
+  assert.equal((await a.runAttempt(input)).usage?.confidence, 'estimated');
+  const options = {
+    cwd: process.cwd(),
+    live: true
+  };
+  assert.equal((await a.verify(p, 'worker', {
+    ...options,
+    live: false
+  })).grade, 'degraded');
+  for (const [role, response] of Object.entries({
+    commander: '{"steps":["change greeting"]}',
+    verifier: '{"A":"PASS","B":"REJECT"}',
+    worker: '--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1 +1 @@\n-hello\n+welcome'
+  })) {
+    content = response;
+    assert.equal((await a.verify(p, role as RoleKind, options)).grade, 'pass', role);
+  }
+  content = '{"A":"PASS","B":"PASS"}';
+  assert.equal((await a.verify(p, 'verifier', options)).grade, 'fail');
+  assert.equal((await verifyWithAdapter(a, {
+    ...p,
+    enabled: false
+  }, 'worker', options)).grade, 'fail');
+});
+test('doctor reports all adapters and actual host runtime', async () => {
+  const d = await runDoctor(process.cwd());
+  assert.equal(d.nodeVersion, process.version);
+  assert.equal(d.sqliteReady, true);
+  assert.match(d.gitVersion!, /git version/);
+  assert.deepEqual(d.tools.map(t => t.adapter).sort(), Object.keys(adapters).sort());
+});
+test('Claude receives its private prompt file and incomplete streams fail admission', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-claude-'));
+  t.after(() => rmSync(cwd, {
+    recursive: true,
+    force: true
+  }));
+  const file = join(cwd, 'agent.cjs');
+  const wrapper = process.platform === 'win32' ? join(cwd, 'agent.cmd') : join(cwd, 'agent');
+  writeFileSync(wrapper, process.platform === 'win32' ? '@"node" "%~dp0\\agent.cjs" %*' : '#!/bin/sh\nexec "' + process.execPath + '" "' + file + '" "$@"\n', {
+    mode: 0o700
+  });
+  writeFileSync(file, ['const fs=require("fs"),path=process.argv[process.argv.indexOf("--append-system-prompt-file")+1]', 'if(fs.readFileSync(path,"utf8")!=="private rules")process.exit(1)', 'if(process.platform!=="win32" && (fs.statSync(path).mode & 63))process.exit(2)', 'console.log(JSON.stringify({type:"result",subtype:"success",result:path}))'].join(';\n'));
+  const input = {
+    profile: {
+      ...profile('claude'),
+      command: wrapper
+    },
+    cwd,
+    prompt: 'task',
+    instructions: 'private rules'
+  };
+  const result = await adapters.claude.runAttempt(input);
+  assert.equal(result.ok, true, result.text);
+  assert.equal(existsSync(result.text), false);
+  writeFileSync(file, 'console.log(JSON.stringify({type:"system",subtype:"init"}));');
+  assert.equal((await adapters.claude.runAttempt(input)).ok, false);
+});

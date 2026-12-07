@@ -1,0 +1,903 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { join, matchesGlob } from 'node:path';
+import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
+import { adapters, collectLiveQuotas, runDoctor, unquote, verifyAgentProfile } from '@drongo/adapters';
+import type { AttemptInput, AttemptResult, QuotaProbeOptions } from '@drongo/adapters';
+import { checkedPath, GateRunner, git, WorktreeManager } from '@drongo/runtime';
+import type { GateCommand, Workspace } from '@drongo/runtime';
+import { globalConfigDir, loadConfig, readConfig, roles, saveConfig } from './config.js';
+import { forbidden, hash, InstructionEngine } from './instructions.js';
+import { projectIdForPath } from './projects.js';
+import { route } from './router.js';
+import { Store } from './store.js';
+import type { RunContext } from './store.js';
+export interface StepInput extends AttemptInput {
+  role: RoleKind;
+  run: Run;
+  gateResults: GateCommandResult[];
+}
+export type StepExecutor = (input: StepInput) => Promise<AttemptResult>;
+export interface OrchestratorOptions {
+  quotaProbe?: QuotaProbeOptions;
+  doctor?: DoctorReport;
+  globalDir?: string;
+  executor?: StepExecutor;
+  gates?: GateCommand[];
+}
+const now = () => new Date().toISOString();
+const terminal = ['succeeded', 'failed', 'cancelled'];
+const simulated: AgentProfile = {
+  id: 'dry-run', name: 'Dry run', adapter: 'codex', model: 'simulated',
+  enabled: true, roles, specialties: [], costTier: 'free-local'
+};
+function contextUsed(result: AttemptResult, prompt: string, instructions: string) {
+  const reported = (result.usage?.inputTokens ?? 0) + (result.usage?.outputTokens ?? 0) + (result.usage?.cacheReadTokens ?? 0);
+  return reported || Math.max(256, Math.round((prompt.length + instructions.length + result.text.length) / 4));
+}
+function checkLocalInference(profile: AgentProfile, localOnly: boolean) {
+  if (localOnly && !(profile.adapter === 'openai-http' && profile.endpoint && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(profile.endpoint).hostname))) throw new Error('Profile cannot guarantee local inference');
+}
+export function contextWindowLimit(adapter: AgentProfile['adapter'], model: string): number {
+  const m = model.toLowerCase();
+  if (adapter === 'antigravity' || adapter === 'gemini' || m.includes('gemini')) return 1_000_000;
+  if (adapter === 'codex' || adapter === 'claude' || m.includes('claude') || m.includes('gpt-5') || m.includes('gpt-6')) return 200_000;
+  return 128_000;
+}
+const simulate: StepExecutor = async i => ({
+  ok: true,
+  text: i.role === 'verifier' ? JSON.stringify({
+    decision: i.gateResults.every(g => g.passed) ? 'PASS' : 'REJECT',
+    summary: 'Dry-run review'
+  }) : 'Dry-run ' + i.role
+});
+function defaultGates(root: string): GateCommand[] {
+  const pkg = join(root, 'package.json');
+  if (existsSync(pkg)) {
+    const scripts = JSON.parse(readFileSync(pkg, 'utf8')).scripts ?? {};
+    const gates = ['typecheck', 'test'].filter(k => typeof scripts[k] === 'string').map(id => ({
+      id,
+      command: 'npm',
+      args: ['run', id]
+    }));
+    if (gates.length) return gates;
+  }
+  return [{
+    id: 'patch-check',
+    command: 'git',
+    args: ['diff', '--check', 'HEAD^', 'HEAD']
+  }];
+}
+export class DrongoOrchestrator {
+  readonly csrfToken = randomBytes(32).toString('hex');
+  readonly store: Store;
+  readonly instructions: InstructionEngine;
+  readonly trees: WorktreeManager;
+  readonly gate = new GateRunner();
+  private bus = new EventEmitter();
+  private jobs = new Map<string, {
+    controller: AbortController;
+    done: Promise<void>;
+  }>();
+  config: DrongoConfig;
+  private quotaCache: QuotaWindow[] = [];
+  private quotaUpdated = 0;
+  private collecting?: Promise<QuotaWindow[]>;
+  private constructor(readonly projectRoot: string, public doctor: DoctorReport, readonly options: OrchestratorOptions) {
+    this.config = loadConfig(projectRoot, doctor);
+    this.store = new Store(projectRoot);
+    this.store.recoverIncompleteRuns();
+    this.instructions = new InstructionEngine(projectRoot, options.globalDir ?? globalConfigDir());
+    this.trees = new WorktreeManager(projectRoot);
+  }
+  static async open(root = process.cwd(), options: OrchestratorOptions = {}) {
+    const o = new DrongoOrchestrator(realpathSync(root), options.doctor ?? (await runDoctor(root)), options);
+    try {
+      await o.refreshQuotas();
+      return o;
+    } catch (err) {
+      await o.close();
+      throw err;
+    }
+  }
+  static readQuotas(root = process.cwd(), options?: QuotaProbeOptions) {
+    return collectLiveQuotas(readConfig(root)?.profiles, Store.readQuotaUsage(root), options);
+  }
+  listRuns() {
+    return this.store.list('runs').reverse();
+  }
+  archiveRun(id: string, archived: boolean) {
+    if (typeof archived !== 'boolean') throw new Error('Invalid archive flag');
+    const run = this.store.transaction(() => {
+      const current = this.store.get('runs', id);
+      const updated: Run = {
+        ...current,
+        archived,
+        version: current.version + 1,
+        updatedAt: now()
+      };
+      this.store.put('runs', updated);
+      return updated;
+    });
+    this.event(id, 'state.changed', {
+      state: run.state,
+      archived
+    });
+    return this.getRun(id);
+  }
+  getRun(id: string) {
+    return this.store.snapshot(id);
+  }
+  getBootstrap(): BootstrapResponse {
+    const runs = this.listRuns();
+    const projectId = projectIdForPath(this.projectRoot);
+    return {
+      projectId,
+      projectRoot: this.projectRoot,
+      projects: [{
+        id: projectId,
+        name: this.config.projectName,
+        rootPath: this.projectRoot,
+        active: true,
+        taskCount: runs.length,
+        activeRunCount: runs.filter(r => !terminal.includes(r.state)).length
+      }],
+      config: this.config,
+      doctor: this.doctor,
+      runs,
+      activeRun: runs[0] && this.getRun(runs[0].id),
+      chatMessages: this.store.list('chat_messages'),
+      usageSummary: this.getUsageSummary(),
+      quotas: this.getQuotas(),
+      instructionsTree: this.listInstructions(),
+      csrfToken: this.csrfToken
+    };
+  }
+  async refreshDoctor() {
+    return this.doctor = await runDoctor(this.projectRoot);
+  }
+  saveConfig(c: DrongoConfig) {
+    this.config = saveConfig(this.projectRoot, c);
+    this.quotaUpdated = 0;
+    this.collecting = undefined;
+    return this.config;
+  }
+  private profile(id: string) {
+    const p = this.config.profiles.find(p => p.id === id);
+    if (!p) throw new Error('Unknown profile');
+    return p;
+  }
+  roster() {
+    return {
+      defaultCommanderId: this.config.defaultCommanderId ?? null,
+      defaultVerifierId: this.config.defaultVerifierId ?? null,
+      profiles: this.config.profiles.map(p => ({
+        id: p.id, name: p.name, adapter: p.adapter, model: p.model, enabled: p.enabled,
+        roles: p.roles, specialties: p.specialties, costTier: p.costTier, poolId: p.poolId,
+        verify: Object.fromEntries(p.roles.map(role => [role, p.lastVerify?.[role]?.grade ?? 'unverified']))
+      }))
+    };
+  }
+  async delegate(req: { role: RoleKind; specialty?: AgentProfile['specialties'][number]; agent?: string; prompt: string; dryRun?: boolean }) {
+    if (!roles.includes(req.role) || typeof req.prompt !== 'string' || !req.prompt.trim()) throw new Error('A valid role and non-empty prompt are required');
+    const config = req.agent === undefined ? this.config : { ...this.config, profiles: [this.profile(req.agent)] };
+    const { profile, reason } = req.dryRun && !config.profiles.length ? { profile: simulated, reason: 'Dry-run simulation' } : route(config, req.role, req.specialty);
+    const manifest = this.instructions.compile(profile, req.role);
+    let result: AttemptResult;
+    if (req.dryRun) {
+      result = { ok: true, text: 'Dry-run ' + req.role };
+    } else {
+      let work: Workspace | undefined;
+      try {
+        checkLocalInference(profile, manifest.permissionSummary.localOnly);
+        work = this.trees.create(randomUUID());
+        result = await adapters[profile.adapter].runAttempt({
+          profile, role: req.role, prompt: req.prompt, cwd: work.path, instructions: manifest.effectivePrompt
+        });
+        if ((result.ok || result.usage) && (profile.adapter === 'gemini' || profile.adapter === 'antigravity')) {
+          this.store.recordDelegateUsage({ profileId: profile.id, adapter: profile.adapter, observedAt: now(),
+            inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens });
+          this.quotaUpdated = 0;
+        }
+        const changes = this.trees.changes(work);
+        if (changes.length) {
+          for (const f of changes) this.checkWrite(manifest.permissionSummary, f.path);
+          const patch = this.trees.diff(work, this.trees.commit(work));
+          if (!result.text.includes(patch.trim())) result.text += '\n' + patch;
+        }
+      } catch (error) {
+        result = { ok: false, text: String(error) };
+      } finally {
+        if (work) this.trees.cleanup(work);
+      }
+    }
+    return {
+      profileId: profile.id, adapter: profile.adapter, model: result.usage?.actualModel || profile.model,
+      routingReason: req.agent ? 'Explicit profile: ' + reason : reason,
+      ok: result.ok, text: result.text, usage: result.usage ?? null,
+      contextUsedTokens: contextUsed(result, req.prompt, manifest.effectivePrompt),
+      contextLimitTokens: contextWindowLimit(profile.adapter, result.usage?.actualModel || profile.model)
+    };
+  }
+  private checkWrite(permissions: ReturnType<InstructionEngine['compile']>['permissionSummary'], path: string) {
+    if (!permissions.canWrite || !permissions.allowedPaths.some(p => matchesGlob(path, p)) || permissions.forbiddenPaths.some(p => matchesGlob(path, p))) throw new Error('Path outside worker permissions: ' + path);
+  }
+  async verifyAgent(id: string, role: RoleKind, live = false) {
+    if (!roles.includes(role) || typeof live !== 'boolean') throw new Error('Invalid verify request');
+    const p = this.profile(id);
+    const report = await verifyAgentProfile(p, role, {
+      cwd: this.projectRoot,
+      live
+    });
+    const config = this.saveConfig({
+      ...this.config,
+      profiles: this.config.profiles.map(a => a.id === id ? {
+        ...a,
+        lastVerify: {
+          ...a.lastVerify,
+          [role]: report
+        }
+      } : a)
+    });
+    return {
+      report,
+      config
+    };
+  }
+  listInstructions() {
+    return this.instructions.list(this.config.profiles);
+  }
+  readInstruction(scope: InstructionScope, key?: string) {
+    return this.instructions.read(scope, key);
+  }
+  writeInstruction(req: SaveInstructionRequest) {
+    return this.instructions.write(req);
+  }
+  previewInstructions(id: string, role: RoleKind) {
+    return {
+      manifest: this.instructions.compile(this.profile(id), role)
+    };
+  }
+  subscribe(id: string, listener: (e: AgentEvent) => void) {
+    this.bus.on(id, listener);
+    return () => {
+      this.bus.off(id, listener);
+    };
+  }
+  private event(runId: string, kind: AgentEvent['kind'], payload: AgentEvent['payload'], attempt?: Attempt, source: AgentEvent['source'] = 'host_observed') {
+    const event = this.store.appendEvent({
+      v: 1,
+      runId,
+      kind,
+      payload,
+      source,
+      observedAt: now(),
+      attemptId: attempt?.id,
+      stepId: attempt?.stepId,
+      epoch: attempt?.leaseEpoch
+    });
+    this.bus.emit(runId, event);
+  }
+  private chat(id: string, role: 'user' | 'commander', content: string) {
+    this.store.put('chat_messages', {
+      id: randomUUID(),
+      runId: id,
+      role,
+      content,
+      createdAt: now(),
+      deliverySummary: this.store.context(id).delivery
+    });
+  }
+  private state(id: string, state: Run['state'], changes: Partial<Run> = {}, expected?: Run['state'][]) {
+    const status: Ticket['status'] = state === 'succeeded' ? 'delivered' : state === 'cancelled' || state === 'failed' ? state : ['awaiting_approval', 'paused'].includes(state) ? 'waiting' : 'active';
+    const run = this.store.transaction(() => {
+      const current = this.store.get('runs', id);
+      if (current.state === 'cancelled' && state !== 'cancelled') throw new Error('Run cancelled');
+      if (expected && !expected.includes(current.state)) throw new Error('Run changed before the request was applied');
+      const run = {
+        ...current,
+        ...changes,
+        state,
+        updatedAt: now(),
+        version: current.version + 1
+      };
+      this.store.put('runs', run);
+      if (expected) this.store.setContext(id, {
+        ...this.store.context(id),
+        ownerPid: process.pid
+      });
+      const ticket = this.store.get('tickets', run.ticketId);
+      this.store.put('tickets', {
+        ...ticket,
+        status,
+        version: ticket.version + 1,
+        updatedAt: run.updatedAt
+      });
+      return run;
+    });
+    this.event(id, 'state.changed', {
+      state
+    });
+    return run;
+  }
+  private launch(id: string, fn: (signal: AbortSignal) => Promise<void>) {
+    if (this.jobs.has(id)) throw new Error('Run already active');
+    const controller = new AbortController();
+    const monitor = setInterval(() => {
+      if (this.store.get('runs', id).state === 'cancelled') controller.abort();
+    }, 250);
+    const done = Promise.resolve().then(() => {
+      controller.signal.throwIfAborted();
+      return fn(controller.signal);
+    }).catch(error => {
+      if (this.store.get('runs', id).state !== 'cancelled') {
+        this.event(id, 'error', {
+          summary: String(error)
+        });
+        this.state(id, 'failed');
+      }
+    }).finally(() => {
+      clearInterval(monitor);
+      this.jobs.delete(id);
+      if (this.store.get('runs', id).state === 'cancelled') this.cleanupCancelled(id);
+    });
+    this.jobs.set(id, {
+      controller,
+      done
+    });
+  }
+  async waitForRun(id: string) {
+    await this.jobs.get(id)?.done;
+    return this.getRun(id);
+  }
+  async dispatch(req: CreateRunRequest, onEvent?: (event: AgentEvent) => void) {
+    const snapshot = this.createRun(req);
+    if (onEvent) for (const e of snapshot.events) onEvent(e);
+    const unsubscribe = onEvent && this.subscribe(snapshot.run.id, onEvent);
+    try {
+      return await this.waitForRun(snapshot.run.id);
+    } finally {
+      unsubscribe?.();
+    }
+  }
+  createRun(req: CreateRunRequest) {
+    if (typeof req.intent !== 'string' || !req.intent.trim() || [req.dryRun, req.autoApprove].some(v => v !== undefined && typeof v !== 'boolean')) throw new Error('Invalid run request');
+    const id = randomUUID(),
+      ticketId = randomUUID(),
+      createdAt = now();
+    const work = this.trees.create(id);
+    try {
+      const gates = this.commands(!!req.dryRun, work.path);
+      const gateIds = gates.map(g => g.id);
+      if (!gateIds.length) throw new Error('At least one host gate is required');
+      const body = {
+        goal: req.intent,
+        allowedPaths: ['**'],
+        forbiddenPaths: [...forbidden],
+        criteria: [{
+          id: 'AC-1',
+          description: req.intent,
+          required: true
+        }],
+        gateIds,
+        maxReworkRounds: 2
+      };
+      this.store.transaction(() => {
+        this.store.put('tickets', {
+          id: ticketId,
+          intent: req.intent,
+          desiredTarget: 'drongo/integration',
+          activeRunId: id,
+          status: 'open',
+          version: 1,
+          createdAt,
+          updatedAt: createdAt
+        });
+        this.store.put('runs', {
+          id,
+          ticketId,
+          title: req.intent.slice(0, 100),
+          intent: req.intent,
+          baseSha: work.baseSha,
+          mandate: {
+            ...body,
+            hash: hash(JSON.stringify(body))
+          },
+          state: 'queued',
+          reworkRound: 0,
+          leaseEpoch: 0,
+          version: 1,
+          createdAt,
+          updatedAt: createdAt
+        });
+        this.store.setContext(id, {
+          work,
+          gates,
+          dryRun: !!req.dryRun,
+          ownerPid: process.pid
+        });
+      });
+    } catch (error) {
+      this.trees.cleanup(work);
+      throw error;
+    }
+    this.chat(id, 'user', req.intent);
+    this.event(id, 'state.changed', {
+      state: 'queued'
+    });
+    this.launch(id, async signal => {
+      this.state(id, 'planning');
+      const ctx = this.store.context(id);
+      const plan = await this.trees.inspect(work, work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, 'Write an implementation plan for:\n' + req.intent, [], signal));
+      signal.throwIfAborted();
+      if (!plan.result.ok) throw new Error(plan.result.text);
+      ctx.plan = plan.result.text;
+      this.store.setContext(id, ctx);
+      this.chat(id, 'commander', ctx.plan);
+      if (req.autoApprove ?? this.config.features.autoApprovePlan) {
+        await this.execute(id, ctx, signal);
+      } else {
+        this.store.setContext(id, {
+          ...ctx,
+          ownerPid: undefined
+        });
+        this.state(id, 'awaiting_approval');
+      }
+    });
+    return this.getRun(id);
+  }
+  approveRun(id: string) {
+    const run = this.store.get('runs', id);
+    if (!['awaiting_approval', 'paused'].includes(run.state)) throw new Error('Run is not awaiting approval');
+    const ctx = this.store.context(id);
+    this.state(id, 'executing', {}, ['awaiting_approval', 'paused']);
+    ctx.ownerPid = process.pid;
+    this.store.setContext(id, ctx);
+    this.launch(id, signal => this.execute(id, ctx, signal));
+    return this.getRun(id);
+  }
+  cancelRun(id: string) {
+    const run = this.store.get('runs', id);
+    if (!terminal.includes(run.state)) {
+      this.jobs.get(id)?.controller.abort();
+      this.state(id, 'cancelled');
+      if (!this.jobs.has(id) && ['paused', 'awaiting_approval'].includes(run.state)) this.cleanupCancelled(id);
+    }
+    return this.getRun(id);
+  }
+  private cleanupCancelled(id: string) {
+    const ctx = this.store.context(id);
+    if (!ctx.delivery && existsSync(ctx.work.path)) this.trees.cleanup(ctx.work);
+  }
+  private commands(dry: boolean, cwd: string) {
+    return this.options.gates ?? (dry ? [{
+      id: 'dry-run',
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)']
+    }] : defaultGates(cwd));
+  }
+  private async attempt(id: string, ctx: RunContext, role: RoleKind, cwd: string, prompt: string, gates: GateCommandResult[], signal: AbortSignal, worker?: AgentProfile) {
+    signal.throwIfAborted();
+    const run = this.store.get('runs', id);
+    const specialty = role === 'commander' ? 'architecture' : role === 'verifier' ? 'tests' : /frontend|界面|页面/i.test(run.intent) ? 'frontend' : /docs|文档/i.test(run.intent) ? 'docs' : 'backend';
+    const {
+      profile,
+      reason
+    } = ctx.dryRun && !this.config.profiles.length ? {
+      profile: simulated,
+      reason: 'Dry-run simulation'
+    } : route(this.config, role, specialty, worker);
+    const manifest = this.instructions.compile(profile, role, run.mandate);
+    const kind = role === 'commander' ? 'plan' : role === 'verifier' ? 'verify' : 'work';
+    const steps = this.store.list('steps', id),
+      prev = steps.filter(s => s.kind === kind);
+    const step: Step = {
+      id: randomUUID(),
+      runId: id,
+      logicalKey: kind,
+      title: role,
+      description: prompt.slice(0, 2000),
+      revision: prev.length + 1,
+      kind,
+      deps: steps.length ? [steps.at(-1)!.id] : [],
+      role,
+      specialty,
+      assignedProfileId: profile.id,
+      assignedProfileName: profile.name,
+      assignedAdapter: profile.adapter,
+      assignedModel: profile.model,
+      routingReason: reason,
+      state: 'running',
+      startedAt: now()
+    };
+    const attempt: Attempt = {
+      id: randomUUID(),
+      runId: id,
+      stepId: step.id,
+      ordinal: step.revision,
+      profileId: profile.id,
+      adapter: profile.adapter,
+      model: profile.model,
+      leaseEpoch: run.leaseEpoch + 1,
+      outcome: 'running',
+      startedAt: now(),
+      workspacePath: cwd
+    };
+    this.store.transaction(() => {
+      this.store.put('runs', {
+        ...run,
+        leaseEpoch: attempt.leaseEpoch,
+        version: run.version + 1,
+        updatedAt: now()
+      });
+      this.store.put('steps', step);
+      this.store.put('attempts', attempt);
+    });
+    let result: AttemptResult;
+    try {
+      const exec = this.options.executor ?? (ctx.dryRun ? simulate : (i: StepInput) => adapters[i.profile.adapter].runAttempt(i));
+      if (!ctx.dryRun) checkLocalInference(profile, manifest.permissionSummary.localOnly);
+      if (!ctx.dryRun && profile.adapter === 'openai-http') {
+        const files = git(cwd, ['ls-files', '-z']).split('\0').filter(Boolean);
+        let sample = '';
+        for (const file of files) {
+          if (manifest.permissionSummary.forbiddenPaths.some(p => matchesGlob(file, p))) continue;
+          const path = checkedPath(cwd, file),
+            stat = statSync(path, {
+              throwIfNoEntry: false
+            });
+          if (!stat?.isFile() || stat.size > 32000 || sample.length + stat.size > 96000) continue;
+          const content = readFileSync(path, 'utf8');
+          if (!content.includes('\0')) sample += '\n--- ' + file + ' ---\n' + content;
+        }
+        prompt += '\nRepository excerpts:\n' + sample;
+      }
+      const previous = role === 'worker' && ['codex', 'claude', 'gemini'].includes(profile.adapter) ? this.store.list('attempts', id).findLast(a => a.profileId === profile.id && a.workspacePath === cwd && !!a.sessionRef) : undefined;
+      result = await exec({
+        profile,
+        role,
+        run,
+        cwd,
+        prompt,
+        instructions: manifest.effectivePrompt,
+        signal,
+        gateResults: gates,
+        sessionRef: previous?.sessionRef,
+        onEvent: e => {
+          if (!signal.aborted) this.event(id, e.kind, {
+            summary: e.text,
+            detail: e.detail
+          }, attempt, 'agent_reported');
+        }
+      });
+    } catch (error) {
+      result = {
+        ok: false,
+        text: String(error)
+      };
+    }
+    const finishedAt = now();
+    const ctxLimit = contextWindowLimit(profile.adapter, result.usage?.actualModel || profile.model);
+    const ctxUsed = contextUsed(result, prompt, manifest.effectivePrompt);
+    attempt.outcome = signal.aborted ? 'cancelled' : result.ok ? 'succeeded' : 'failed';
+    attempt.sessionRef = result.sessionRef;
+    attempt.finishedAt = finishedAt;
+    attempt.summary = result.text.slice(-4000);
+    attempt.contextUsedTokens = ctxUsed;
+    attempt.contextLimitTokens = ctxLimit;
+    this.store.transaction(() => {
+      this.store.put('attempts', attempt);
+      this.store.put('steps', {
+        ...step,
+        contextUsedTokens: ctxUsed,
+        contextLimitTokens: ctxLimit,
+        state: attempt.outcome === 'cancelled' ? 'cancelled' : result.ok ? 'succeeded' : 'failed',
+        finishedAt
+      });
+      const usage = result.usage ?? (!ctx.dryRun && result.ok && ['gemini', 'antigravity'].includes(profile.adapter) ? { confidence: 'unknown' as const, actualModel: profile.model } : undefined);
+      if (usage) this.store.put('usage_records', {
+        ...usage,
+        id: randomUUID(),
+        runId: id,
+        stepId: step.id,
+        attemptId: attempt.id,
+        profileId: profile.id,
+        profileName: profile.name,
+        role,
+        adapter: profile.adapter,
+        actualModel: usage.actualModel || profile.model,
+        observedAt: finishedAt
+      });
+    });
+    signal.throwIfAborted();
+    return {
+      profile,
+      attempt,
+      result,
+      manifest
+    };
+  }
+  private async execute(id: string, ctx: RunContext, signal: AbortSignal) {
+    const {
+      work
+    } = ctx;
+    const commands = ctx.gates ?? this.commands(ctx.dryRun, work.path);
+    for (;;) {
+      const run = this.state(id, 'executing');
+      const task = [run.intent, ctx.plan, ctx.feedback, 'Implement in this workspace, or return a unified git diff for host application.'].filter(Boolean).join('\n\n');
+      const worker = await this.attempt(id, ctx, 'worker', work.path, task, [], signal);
+      const patch = unquote(worker.result.text);
+      if (worker.result.ok && /^(diff --git |--- )/.test(patch)) {
+        try {
+          git(work.path, ['apply', '--whitespace=nowarn', '-'], patch + '\n');
+        } catch (error) {
+          // A CLI may both edit its checkout and include the applied diff in its reply.
+          try {
+            git(work.path, ['apply', '--reverse', '--check', '-'], patch + '\n');
+          } catch {
+            worker.result = {
+              ...worker.result,
+              ok: false,
+              text: String(error)
+            };
+            this.store.put('attempts', {
+              ...worker.attempt,
+              outcome: 'failed',
+              errorMessage: String(error)
+            });
+            this.store.put('steps', {
+              ...this.store.get('steps', worker.attempt.stepId),
+              state: 'failed'
+            });
+          }
+        }
+      }
+      const permissions = worker.manifest.permissionSummary;
+      for (const f of this.trees.changes(work)) {
+        this.checkWrite(permissions, f.path);
+      }
+      const sha = this.trees.commit(work);
+      this.state(id, 'verifying');
+      const gateStep: Step = {
+        id: randomUUID(),
+        runId: id,
+        logicalKey: 'gate',
+        kind: 'gate',
+        role: 'verifier',
+        state: 'running',
+        title: 'Host acceptance gates',
+        description: commands.map(g => g.id).join(', '),
+        revision: worker.attempt.ordinal,
+        deps: [worker.attempt.stepId],
+        startedAt: now()
+      };
+      this.store.put('steps', gateStep);
+      let gateResults: GateCommandResult[];
+      try {
+        gateResults = await this.trees.inspect(work, sha, cwd => this.gate.run(cwd, commands, signal));
+        gateStep.state = gateResults.every(g => g.passed) ? 'succeeded' : 'failed';
+      } catch (error) {
+        gateStep.state = signal.aborted ? 'cancelled' : 'failed';
+        throw error;
+      } finally {
+        this.store.put('steps', {
+          ...gateStep,
+          finishedAt: now()
+        });
+      }
+      for (const result of gateResults) {
+        this.event(id, 'gate.finished', {
+          ...result,
+          candidateSha: sha
+        });
+      }
+      const diff = this.trees.diff(work, sha);
+      const review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, 'Review this candidate against the goal and host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.\n' + JSON.stringify({
+        goal: run.intent,
+        workerOk: worker.result.ok,
+        gateResults,
+        diff: diff.slice(0, 80000)
+      }), gateResults, signal, worker.profile));
+      let opinion: {
+        decision?: unknown;
+        summary?: unknown;
+      } = {};
+      try {
+        opinion = JSON.parse(unquote(review.result.text)) ?? {};
+      } catch {/* Invalid evidence fails closed. */}
+      const pass = worker.result.ok && review.result.ok && gateResults.every(g => g.passed) && opinion.decision === 'PASS';
+      const reasons = [!worker.result.ok && worker.result.text, ...gateResults.filter(g => !g.passed).map(g => g.command + '\n' + g.outputSnippet), typeof opinion.summary === 'string' ? opinion.summary : review.result.text].filter(Boolean).join('\n');
+      const verdict: Verdict = {
+        id: randomUUID(),
+        runId: id,
+        stepId: review.attempt.stepId,
+        attemptId: review.attempt.id,
+        reviewerProfileId: review.profile.id,
+        candidateSha: sha,
+        baseSha: work.baseSha,
+        mandateHash: run.mandate.hash,
+        decision: pass ? 'PASS' : 'REJECT',
+        summary: reasons,
+        findings: pass ? [] : [{
+          criterionId: 'AC-1',
+          severity: 'blocker',
+          message: reasons
+        }],
+        gateResults,
+        createdAt: now()
+      };
+      this.store.put('verdicts', verdict);
+      this.event(id, 'verdict.recorded', {
+        decision: verdict.decision,
+        candidateSha: sha,
+        summary: reasons,
+        gateBundleHash: hash(JSON.stringify(gateResults))
+      }, review.attempt);
+      if (pass) {
+        this.state(id, 'integrating');
+        const resultBranch = this.trees.publish(work, sha, ctx.delivery?.candidateSha);
+        ctx.delivery = {
+          runId: id,
+          resultBranch,
+          baseSha: work.baseSha,
+          candidateSha: sha,
+          filesChanged: this.trees.changes(work, sha),
+          gatePassed: true,
+          verdict,
+          diffPreview: diff.slice(0, 100000)
+        };
+        this.store.setContext(id, ctx);
+        this.chat(id, 'commander', reasons);
+        this.state(id, 'succeeded');
+        this.event(id, 'delivery.ready', {
+          resultBranch,
+          candidateSha: sha
+        });
+        return;
+      }
+      if (run.reworkRound >= run.mandate.maxReworkRounds) throw new Error('Rework limit reached: ' + reasons);
+      ctx.feedback = reasons;
+      this.store.setContext(id, ctx);
+      this.state(id, 'executing', {
+        reworkRound: run.reworkRound + 1
+      });
+    }
+  }
+  deliverRun(id: string, req: DeliverRunRequest) {
+    const actions = {
+      merge: 'merged',
+      'keep-branch': 'kept-branch',
+      rework: 'rework-requested'
+    } as const;
+    if (!Object.hasOwn(actions, req.action) || req.feedback !== undefined && typeof req.feedback !== 'string') {
+      throw new Error('Invalid delivery request');
+    }
+    const action = actions[req.action];
+    let launchRework = false;
+    const ctx = this.store.transaction(() => {
+      const run = this.store.get('runs', id);
+      const context = this.store.context(id);
+      const delivery = context.delivery;
+      if (delivery?.deliveredAction === action) return context;
+      if (run.state !== 'succeeded' || !delivery) throw new Error('Delivery is not ready');
+      if (delivery.deliveredAction) throw new Error('Delivery already resolved');
+      if (req.action === 'merge') this.trees.merge(context.work, delivery.candidateSha);
+      if (req.action === 'rework') {
+        context.feedback = req.feedback ?? 'Revise the candidate';
+        context.ownerPid = process.pid;
+        this.store.put('runs', {
+          ...run,
+          state: 'queued',
+          reworkRound: run.reworkRound + 1,
+          version: run.version + 1,
+          updatedAt: now()
+        });
+        launchRework = true;
+      }
+      delivery.deliveredAction = action;
+      this.store.setContext(id, context);
+      return context;
+    });
+    if (launchRework) {
+      this.event(id, 'state.changed', {
+        state: 'queued'
+      });
+      this.launch(id, signal => this.execute(id, ctx, signal));
+    } else if (req.action !== 'rework' && (!ctx.work.copy || ctx.work.unborn) && existsSync(ctx.work.path)) {
+      this.trees.cleanup(ctx.work);
+    }
+    return this.getRun(id);
+  }
+  getQuotas(): QuotaWindow[] {
+    // Synchronous callers get the last snapshot while an expired cache is revalidated.
+    if (Date.now() - this.quotaUpdated >= 30_000 && !this.collecting) void this.refreshQuotas().catch(() => {});
+    return this.quotaCache.map(w => w.resetsAt && Date.parse(w.resetsAt) <= Date.now()
+      ? { ...w, stale: true, remainingPct: undefined } : { ...w });
+  }
+  async refreshQuotas(force = true): Promise<QuotaWindow[]> {
+    if (!force && Date.now() - this.quotaUpdated < 30_000) return this.getQuotas();
+    if (this.collecting) return this.collecting;
+    const config = this.config;
+    this.collecting = collectLiveQuotas(config.profiles, Store.quotaUsage(this.store.db), this.options.quotaProbe)
+      .then(windows => {
+        if (this.config === config) {
+          this.quotaCache = windows;
+          this.quotaUpdated = Date.now();
+        }
+        return windows;
+      }).finally(() => {
+        if (this.config === config) this.collecting = undefined;
+      });
+    return this.collecting;
+  }
+  getUsageSummary(): UsageSummary {
+    const empty = () => ({
+      tokens: 0,
+      costUsd: 0,
+      runs: 0
+    });
+    const s: UsageSummary = {
+      totalRuns: this.listRuns().length,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalCostUsd: 0,
+      estimatedSavingsUsd: 0,
+      byRole: {
+        worker: empty(),
+        verifier: empty(),
+        commander: empty()
+      },
+      byProfile: []
+    };
+    const seen = new Set<string>();
+    for (const u of this.store.list('usage_records')) {
+      const input = u.inputTokens ?? 0,
+        output = u.outputTokens ?? 0,
+        cost = u.costUsd ?? 0,
+        equiv = u.equivalentApiCostUsd ?? cost;
+      s.totalInputTokens += input;
+      s.totalOutputTokens += output;
+      s.totalCacheReadTokens += u.cacheReadTokens ?? 0;
+      s.totalCostUsd += cost;
+      s.estimatedSavingsUsd += Math.max(0, equiv - cost);
+      const bucket = s.byRole[u.role],
+        key = u.role + ':' + u.runId;
+      bucket.costUsd += cost;
+      bucket.tokens += input + output;
+      if (!seen.has(key)) {
+        bucket.runs++;
+        seen.add(key);
+      }
+      let p = s.byProfile.find(p => p.profileId === u.profileId);
+      if (!p) {
+        p = {
+          profileId: u.profileId,
+          name: u.profileName,
+          adapter: u.adapter,
+          tokens: 0,
+          costUsd: 0,
+          equivalentApiCostUsd: 0,
+          attempts: 0
+        };
+        s.byProfile.push(p);
+      }
+      p.attempts++;
+      p.tokens += input + output;
+      p.costUsd += cost;
+      p.equivalentApiCostUsd += equiv;
+    }
+    return s;
+  }
+  async close() {
+    for (const id of this.jobs.keys()) {
+      this.cancelRun(id);
+    }
+    await Promise.all([...this.jobs.values()].map(j => j.done));
+    this.store.close();
+  }
+  [Symbol.asyncDispose]() {
+    return this.close();
+  }
+}

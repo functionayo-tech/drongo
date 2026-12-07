@@ -1,0 +1,28 @@
+{
+  "name": "drongo-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Drongo — Vendor-neutral multi-agent coding orchestrator and visual studio",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "scripts": {
+    "build": "npm run build --workspace=@drongo/protocol && npm run build --workspace=@drongo/runtime && npm run build --workspace=@drongo/adapters && npm run build --workspace=@drongo/core && npm run build --workspace=@drongo/studio && npm run build --workspace=drongo",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev:studio": "npm run dev --workspace=@drongo/studio",
+    "dev:desktop": "npm run start --workspace=@drongo/desktop",
+    "build:desktop": "npm run package --workspace=@drongo/desktop",
+    "app": "node apps/cli/dist/bin.js app",
+    "drongo": "node apps/cli/dist/bin.js"
+  }
+}

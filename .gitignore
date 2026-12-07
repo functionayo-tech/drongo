@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+coverage/
+.drongo/
+apps/desktop/app-bundle/
+apps/desktop/release/
+*.log
+.env
+.env.local
+.DS_Store
+Thumbs.db
