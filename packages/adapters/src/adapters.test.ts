@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterKind, AgentProfile, RoleKind, UsageRecord } from '@drongo/protocol';
-import { adapters, collectLiveQuotas, completionRequest, extractJsonObject, extractUnifiedDiff, runDoctor, verifyWithAdapter } from './index.js';
+import { adapters, collectLiveQuotas, completionRequest, discoverModels, extractJsonObject, extractUnifiedDiff, parseAgyModels, parseCodexModelsCache, parseOpenAiModelsPayload, parseOpenCodeModels, parsePiModels, runDoctor, verifyWithAdapter } from './index.js';
 const profile = (adapter: AdapterKind): AgentProfile => ({
   id: 'test',
   name: 'test',
@@ -489,4 +489,62 @@ test('reasoningEffort maps to provider-specific CLI flags and HTTP body fields',
   assert.equal((httpReq.body as Record<string, unknown>).reasoning_effort, 'high');
   const httpDefault = completionRequest({ profile: { ...profile('openai-http'), endpoint: 'http://127.0.0.1:8787/v1', model: 'o3', reasoningEffort: 'default' }, cwd: '.', prompt: 'hi' });
   assert.equal((httpDefault.body as Record<string, unknown>).reasoning_effort, undefined);
+});
+test('discoverModels parses CLI outputs, local caches, and mock Magpie /v1/models', async t => {
+  assert.deepEqual(
+    parseAgyModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n').map(m => m.id),
+    ['gemini-4-neon-high', 'claude-opus-5-5-high']
+  );
+  assert.deepEqual(
+    parseOpenCodeModels('moonshot/kimi-k3\nanthropic/claude-sonnet-4-6\nnot a model line\n').map(m => m.id),
+    ['moonshot/kimi-k3', 'anthropic/claude-sonnet-4-6']
+  );
+  assert.deepEqual(
+    parsePiModels('provider  model  context\n---\nopenai  gpt-6-astra  200k\nanthropic  claude-opus-5-5  200k\n').map(m => m.id),
+    ['openai/gpt-6-astra', 'anthropic/claude-opus-5-5']
+  );
+  assert.deepEqual(
+    parseCodexModelsCache(JSON.stringify({ models: [{ slug: 'gpt-6.2-astra', display_name: 'GPT-6.2 Astra' }] })).map(m => m.id),
+    ['gpt-6.2-astra']
+  );
+  assert.deepEqual(
+    parseOpenAiModelsPayload({ data: [{ id: 'magpie/claude-opus-5.5' }, { id: 'magpie/kimi-k3' }] }).map(m => m.id),
+    ['magpie/claude-opus-5.5', 'magpie/kimi-k3']
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'drongo-models-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const codexHome = join(dir, 'codex');
+  const claudeDir = join(dir, 'claude');
+  mkdirSync(codexHome, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-6.2-astra"\n');
+  writeFileSync(join(codexHome, 'models_cache.json'), JSON.stringify({ models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol' }] }));
+  writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({ model: 'claude-opus-5-5', env: { ANTHROPIC_AUTH_TOKEN: 'secret-ignored' } }));
+
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'claude-opus-5.5' }, { id: 'kimi-k3.1-pro' }] }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+
+  const discovered = await discoverModels({
+    codexHome,
+    claudeConfigDir: claudeDir,
+    magpieBaseUrl: `http://127.0.0.1:${port}`,
+    skipCli: true,
+  });
+  assert.ok(discovered.codex.some(m => m.id === 'gpt-6.2-astra'));
+  assert.ok(discovered.codex.some(m => m.id === 'gpt-6.2-sol'));
+  assert.ok(discovered.claude.some(m => m.id === 'claude-opus-5-5'));
+  assert.ok(discovered.claude.some(m => m.id === 'claude-opus-5.5'));
+  assert.ok(!discovered.claude.some(m => m.id.includes('secret-ignored')));
+  assert.ok(discovered['openai-http'].some(m => m.id === 'kimi-k3.1-pro'));
+  assert.equal(discovered.codex[0].id, 'default');
 });

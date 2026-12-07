@@ -3,9 +3,11 @@ import type {
   AdapterKind,
   AgentProfile,
   CostTier,
+  DiscoveredModels,
   DiscoveredTool,
   DoctorReport,
   DrongoConfig,
+  ModelOption,
   ReasoningEffort,
   RoleKind,
   SpecialtyTag,
@@ -19,12 +21,16 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
+  X,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
 
 interface TeamRosterViewProps {
   config: DrongoConfig;
   doctor: DoctorReport;
+  models?: DiscoveredModels | null;
+  loadingModels?: boolean;
   verifyingKey: string | null;
   onRefreshDoctor: () => Promise<void>;
   onSaveConfig: (next: DrongoConfig) => Promise<void>;
@@ -53,9 +59,13 @@ const ALL_SPECIALTIES: SpecialtyTag[] = [
   'architecture',
 ];
 
+const CUSTOM_MODEL_VALUE = '__drongo_custom_model__';
+
 export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
   config,
   doctor,
+  models,
+  loadingModels = false,
   verifyingKey,
   onRefreshDoctor,
   onSaveConfig,
@@ -67,11 +77,61 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
   const [newAdapter, setNewAdapter] = useState<AdapterKind>('openai-http');
-  const [newModel, setNewModel] = useState('deepseek-chat');
+  const [newModel, setNewModel] = useState('default');
+  const [newCustomModel, setNewCustomModel] = useState(false);
+  const [newRoles, setNewRoles] = useState<RoleKind[]>([...ALL_ROLES]);
   const [newEffort, setNewEffort] = useState<ReasoningEffort>('default');
-  const [newEndpoint, setNewEndpoint] = useState('http://127.0.0.1:8787/v1');
+  const [newEndpoint, setNewEndpoint] = useState('http://127.0.0.1:3425/v1');
   const [newCostTier, setNewCostTier] = useState<CostTier>('low');
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
+  const [customModelMode, setCustomModelMode] = useState<Record<string, boolean>>({});
+
+  const optionsForAdapter = (adapter: AdapterKind, currentModel?: string): ModelOption[] => {
+    const discovered = models?.[adapter] ?? [];
+    const fallback = MODEL_SUGGESTIONS[adapter].map((id) => ({ id }));
+    const seen = new Map<string, ModelOption>();
+    seen.set('default', { id: 'default', label: 'default' });
+    for (const item of discovered.length > 1 ? discovered : [...discovered, ...fallback]) {
+      if (!seen.has(item.id)) seen.set(item.id, item);
+    }
+    if (currentModel && !seen.has(currentModel)) {
+      seen.set(currentModel, { id: currentModel });
+    }
+    return [...seen.values()];
+  };
+
+  const setDefaultBinding = (profile: AgentProfile, binding: 'commander' | 'verifier') => {
+    const needsRole = !profile.roles.includes(binding);
+    const nextProfiles = needsRole
+      ? config.profiles.map((p) =>
+          p.id === profile.id ? { ...p, roles: [...p.roles, binding] } : p
+        )
+      : config.profiles;
+    void onSaveConfig({
+      ...config,
+      profiles: nextProfiles,
+      ...(binding === 'commander'
+        ? { defaultCommanderId: profile.id }
+        : { defaultVerifierId: profile.id }),
+    });
+  };
+
+  const handleRemoveProfile = (profileId: string) => {
+    if (config.profiles.length <= 1) return;
+    const nextProfiles = config.profiles.filter((p) => p.id !== profileId);
+    const nextCommander =
+      config.defaultCommanderId === profileId ? nextProfiles[0]?.id : config.defaultCommanderId;
+    const nextVerifier =
+      config.defaultVerifierId === profileId
+        ? (nextProfiles.find((p) => p.id !== nextCommander)?.id ?? nextProfiles[0]?.id)
+        : config.defaultVerifierId;
+    void onSaveConfig({
+      ...config,
+      profiles: nextProfiles,
+      defaultCommanderId: nextCommander,
+      defaultVerifierId: nextVerifier,
+    });
+  };
 
   const effortLabel = (effort: ReasoningEffort): string => {
     switch (effort) {
@@ -86,6 +146,7 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
 
   const commitModel = (profile: AgentProfile) => {
     const raw = modelDrafts[profile.id];
+    setCustomModelMode((prev) => ({ ...prev, [profile.id]: false }));
     if (raw === undefined) return;
     const nextModel = raw.trim() || 'default';
     setModelDrafts((prev) => {
@@ -96,6 +157,19 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
     if (nextModel === profile.model) return;
     const nextProfiles = config.profiles.map((p) =>
       p.id === profile.id ? { ...p, model: nextModel } : p
+    );
+    void onSaveConfig({ ...config, profiles: nextProfiles });
+  };
+
+  const selectModel = (profile: AgentProfile, value: string) => {
+    if (value === CUSTOM_MODEL_VALUE) {
+      setCustomModelMode((prev) => ({ ...prev, [profile.id]: true }));
+      setModelDrafts((prev) => ({ ...prev, [profile.id]: profile.model === 'default' ? '' : profile.model }));
+      return;
+    }
+    if (value === profile.model) return;
+    const nextProfiles = config.profiles.map((p) =>
+      p.id === profile.id ? { ...p, model: value } : p
     );
     void onSaveConfig({ ...config, profiles: nextProfiles });
   };
@@ -164,16 +238,17 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
 
   const handleAddProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newModel.trim()) return;
+    const modelValue = newModel.trim() || 'default';
+    if (!newName.trim()) return;
     const id = `agent-${Date.now().toString(36)}`;
     const profile: AgentProfile = {
       id,
       name: newName.trim(),
       adapter: newAdapter,
-      model: newModel.trim(),
+      model: modelValue,
       ...(newEffort !== 'default' ? { reasoningEffort: newEffort } : {}),
       endpoint: newAdapter === 'openai-http' ? newEndpoint.trim() : undefined,
-      roles: ['worker'],
+      roles: newRoles.length > 0 ? [...newRoles] : [...ALL_ROLES],
       specialties:
         newCostTier === 'low' || newCostTier === 'free-local'
           ? ['docs', 'trivial']
@@ -183,6 +258,9 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
     };
     await onSaveConfig({ ...config, profiles: [...config.profiles, profile] });
     setNewName('');
+    setNewModel('default');
+    setNewCustomModel(false);
+    setNewRoles([...ALL_ROLES]);
     setAdding(false);
   };
 
@@ -301,7 +379,12 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
               <select
                 className="input"
                 value={newAdapter}
-                onChange={(e) => setNewAdapter(e.target.value as AdapterKind)}
+                onChange={(e) => {
+                  const next = e.target.value as AdapterKind;
+                  setNewAdapter(next);
+                  setNewModel('default');
+                  setNewCustomModel(false);
+                }}
               >
                 <option value="codex">Codex CLI</option>
                 <option value="claude">Claude Code CLI</option>
@@ -311,12 +394,48 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                 <option value="pi">Pi CLI (pi-coding-agent)</option>
                 <option value="openai-http">OpenAI / Magpie / Ollama HTTP</option>
               </select>
-              <input
-                className="input"
-                placeholder={t('modelPlaceholder')}
-                value={newModel}
-                onChange={(e) => setNewModel(e.target.value)}
-              />
+              {newCustomModel ? (
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <input
+                    className="input mono"
+                    style={{ flex: 1 }}
+                    placeholder={t('modelPlaceholder')}
+                    value={newModel}
+                    autoFocus
+                    onChange={(e) => setNewModel(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => {
+                      setNewCustomModel(false);
+                      setNewModel('default');
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ) : (
+                <select
+                  className="input mono"
+                  value={newModel}
+                  onChange={(e) => {
+                    if (e.target.value === CUSTOM_MODEL_VALUE) {
+                      setNewCustomModel(true);
+                      setNewModel('');
+                    } else {
+                      setNewModel(e.target.value);
+                    }
+                  }}
+                >
+                  {optionsForAdapter(newAdapter, newModel).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label && m.label !== m.id ? `${m.id} — ${m.label}` : m.id}
+                    </option>
+                  ))}
+                  <option value={CUSTOM_MODEL_VALUE}>{t('customModelOption')}</option>
+                </select>
+              )}
               {newAdapter === 'openai-http' && (
                 <input
                   className="input"
@@ -348,6 +467,30 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                 <option value="medium">medium</option>
                 <option value="high">high</option>
               </select>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{t('rolesLabel')}:</span>
+              {ALL_ROLES.map((r) => {
+                const on = newRoles.includes(r);
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    className={`badge ${on ? r : ''}`}
+                    style={{ cursor: 'pointer', opacity: on ? 1 : 0.4 }}
+                    onClick={() =>
+                      setNewRoles((prev) => {
+                        if (prev.includes(r)) {
+                          return prev.length > 1 ? prev.filter((x) => x !== r) : prev;
+                        }
+                        return [...prev, r];
+                      })
+                    }
+                  >
+                    {r}
+                  </button>
+                );
+              })}
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="submit" className="btn btn-cta btn-xs">
@@ -381,44 +524,87 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                         : ''}
                     </div>
                   </div>
-                  <span className="badge mono">{profile.costTier}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="badge mono">{profile.costTier}</span>
+                    {config.profiles.length > 1 && (
+                      <button
+                        className="icon-btn"
+                        style={{ width: 22, height: 22 }}
+                        title={t('removeAgent')}
+                        onClick={() => handleRemoveProfile(profile.id)}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Model & Reasoning Effort */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 126px', gap: 8 }}>
                   <div>
-                    <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 4 }}>
-                      {t('modelLabel')}
+                    <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 4, display: 'flex', justifyContent: 'space-between' }}>
+                      <span>{t('modelLabel')}</span>
+                      {loadingModels && <span style={{ fontSize: 10 }}>{t('loadingModels')}</span>}
                     </div>
-                    <input
-                      className="input mono"
-                      style={{ height: 28, fontSize: 12, padding: '0 8px', width: '100%' }}
-                      list={`drongo-models-${profile.id}`}
-                      value={modelDrafts[profile.id] ?? profile.model}
-                      placeholder="default"
-                      onChange={(e) =>
-                        setModelDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))
-                      }
-                      onBlur={() => commitModel(profile)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          (e.currentTarget as HTMLInputElement).blur();
-                        }
-                        if (e.key === 'Escape') {
-                          setModelDrafts((prev) => {
-                            const next = { ...prev };
-                            delete next[profile.id];
-                            return next;
-                          });
-                        }
-                      }}
-                    />
-                    <datalist id={`drongo-models-${profile.id}`}>
-                      {MODEL_SUGGESTIONS[profile.adapter].map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
+                    {customModelMode[profile.id] ? (
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <input
+                          className="input mono"
+                          style={{ height: 28, fontSize: 12, padding: '0 8px', flex: 1, minWidth: 0 }}
+                          value={modelDrafts[profile.id] ?? ''}
+                          placeholder="default"
+                          autoFocus
+                          onChange={(e) =>
+                            setModelDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))
+                          }
+                          onBlur={() => commitModel(profile)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              (e.currentTarget as HTMLInputElement).blur();
+                            }
+                            if (e.key === 'Escape') {
+                              setCustomModelMode((prev) => ({ ...prev, [profile.id]: false }));
+                              setModelDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[profile.id];
+                                return next;
+                              });
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          style={{ height: 28, padding: '0 6px' }}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setCustomModelMode((prev) => ({ ...prev, [profile.id]: false }));
+                            setModelDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[profile.id];
+                              return next;
+                            });
+                          }}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ) : (
+                      <select
+                        className="input mono"
+                        style={{ height: 28, fontSize: 12, padding: '0 6px', width: '100%' }}
+                        value={profile.model}
+                        onChange={(e) => selectModel(profile, e.target.value)}
+                      >
+                        {optionsForAdapter(profile.adapter, profile.model).map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id}
+                          </option>
+                        ))}
+                        <option value={CUSTOM_MODEL_VALUE}>{t('customModelOption')}</option>
+                      </select>
+                    )}
                   </div>
                   <div>
                     <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 4 }}>
@@ -465,30 +651,22 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                   </div>
                 </div>
 
-                {/* Default bindings */}
+                {/* Default bindings — always accessible; auto-enables role if needed */}
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {profile.roles.includes('commander') && (
-                    <button
-                      className={`btn btn-xs ${isDefaultBoss ? 'btn-cta' : ''}`}
-                      onClick={() =>
-                        void onSaveConfig({ ...config, defaultCommanderId: profile.id })
-                      }
-                    >
-                      <Sparkles size={11} />{' '}
-                      {isDefaultBoss ? t('defaultBoss') : t('setDefaultBoss')}
-                    </button>
-                  )}
-                  {profile.roles.includes('verifier') && (
-                    <button
-                      className={`btn btn-xs ${isDefaultVerifier ? 'btn-emerald' : ''}`}
-                      onClick={() =>
-                        void onSaveConfig({ ...config, defaultVerifierId: profile.id })
-                      }
-                    >
-                      <ShieldCheck size={11} />{' '}
-                      {isDefaultVerifier ? t('defaultVerifier') : t('setDefaultVerifier')}
-                    </button>
-                  )}
+                  <button
+                    className={`btn btn-xs ${isDefaultBoss ? 'btn-cta' : ''}`}
+                    onClick={() => setDefaultBinding(profile, 'commander')}
+                  >
+                    <Sparkles size={11} />{' '}
+                    {isDefaultBoss ? t('defaultBoss') : t('setDefaultBoss')}
+                  </button>
+                  <button
+                    className={`btn btn-xs ${isDefaultVerifier ? 'btn-emerald' : ''}`}
+                    onClick={() => setDefaultBinding(profile, 'verifier')}
+                  >
+                    <ShieldCheck size={11} />{' '}
+                    {isDefaultVerifier ? t('defaultVerifier') : t('setDefaultVerifier')}
+                  </button>
                 </div>
 
                 {/* Specialties */}

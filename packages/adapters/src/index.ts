@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './quotas.js';
+export * from './models.js';
 export * from './doctor.js';
 export * from './verify.js';
 export * from './codex.js';

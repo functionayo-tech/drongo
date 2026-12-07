@@ -4,6 +4,7 @@ import {
   createGoldenReplayFixture,
   type BootstrapResponse,
   type CompiledInstructionsManifest,
+  type DiscoveredModels,
   type DrongoConfig,
   type InstructionTreeNode,
   type RoleKind,
@@ -107,6 +108,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [models, setModels] = useState<DiscoveredModels | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
 
   const t = useMemo(() => createTranslator(locale), [locale]);
   const desktop = useMemo(() => getDesktopBridge(), []);
@@ -366,9 +369,31 @@ export default function App() {
     showToast(t('toastConfigSaved'));
   };
 
+  const handleRefreshModels = async (force = false) => {
+    if (demoMode) return;
+    setLoadingModels(true);
+    try {
+      const discovered = await studioApi.getModels(force);
+      setModels(discovered);
+    } catch {
+      // keep existing model suggestions
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
+  useEffect(() => {
+    if (drawer === 'team' && !demoMode) {
+      void handleRefreshModels(false);
+    }
+  }, [drawer, demoMode]);
+
   const handleRefreshDoctor = async () => {
     if (demoMode) return;
-    const doctor = await studioApi.refreshDoctor();
+    const [doctor] = await Promise.all([
+      studioApi.refreshDoctor(),
+      handleRefreshModels(true),
+    ]);
     setData((prev) => (prev ? { ...prev, doctor } : prev));
     showToast(t('toastDoctorRefreshed'));
   };
@@ -1078,6 +1103,8 @@ export default function App() {
                 <TeamRosterView
                   config={data.config}
                   doctor={data.doctor}
+                  models={models}
+                  loadingModels={loadingModels}
                   verifyingKey={verifyingKey}
                   onRefreshDoctor={handleRefreshDoctor}
                   onSaveConfig={handleSaveConfig}

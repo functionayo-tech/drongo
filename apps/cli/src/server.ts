@@ -127,6 +127,8 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
         value = { ok: true };
       } else if (path === '/api/bootstrap' && method === 'GET') {
         value = await buildBootstrap();
+      } else if (path === '/api/models' && method === 'GET') {
+        value = await o.discoverModels(url.searchParams.get('refresh') === '1');
       } else if (path === '/api/quotas/refresh' && method === 'POST') {
         value = await o.refreshQuotas();
       } else if (path === '/api/projects' && method === 'POST') {

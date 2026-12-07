@@ -2,6 +2,7 @@ import type {
   BootstrapResponse,
   CreateRunRequest,
   DeliverRunRequest,
+  DiscoveredModels,
   DrongoConfig,
   EditPromptRequest,
   InstructionFileResponse,
@@ -42,6 +43,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const studioApi = {
   bootstrap: () => request<BootstrapResponse>('/api/bootstrap'),
+  getModels: (refresh = false) =>
+    request<DiscoveredModels>(refresh ? '/api/models?refresh=1' : '/api/models'),
   registerProject: (body: RegisterProjectRequest) =>
     request<BootstrapResponse>('/api/projects', {
       method: 'POST',

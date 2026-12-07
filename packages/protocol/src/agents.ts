@@ -22,6 +22,14 @@ export type CostTier = 'subscription' | 'free-local' | 'low' | 'medium' | 'high'
 
 export type ReasoningEffort = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+export interface ModelOption {
+  id: string;
+  label?: string;
+  source?: string;
+}
+
+export type DiscoveredModels = Record<AdapterKind, ModelOption[]>;
+
 export type VerifyGrade = 'pass' | 'degraded' | 'fail' | 'unverified';
 
 export interface VerifyCheckItem {

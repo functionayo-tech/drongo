@@ -53,7 +53,7 @@ export function effortArgs(i: AttemptInput, kind: AdapterKind): string[] {
 export function prompt(i: AttemptInput) {
   return [i.instructions, i.prompt].filter(Boolean).join('\n\n');
 }
-function fallbackBinary(binary: string): string | undefined {
+export function fallbackBinary(binary: string): string | undefined {
   if (process.platform === 'win32') {
     if (binary !== 'agy') return undefined;
     const candidates = [

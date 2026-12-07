@@ -3,8 +3,8 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, matchesGlob } from 'node:path';
 import { countRuns, isActiveRun } from '@drongo/protocol';
-import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
-import { adapters, collectLiveQuotas, runDoctor, unquote, verifyAgentProfile } from '@drongo/adapters';
+import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DiscoveredModels, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
+import { adapters, collectLiveQuotas, discoverModels as probeModels, runDoctor, unquote, verifyAgentProfile } from '@drongo/adapters';
 import type { AttemptInput, AttemptResult, QuotaProbeOptions } from '@drongo/adapters';
 import { checkedPath, GateRunner, git, WorktreeManager } from '@drongo/runtime';
 import type { GateCommand, Workspace } from '@drongo/runtime';
@@ -85,6 +85,9 @@ export class DrongoOrchestrator {
   private quotaCache: QuotaWindow[] = [];
   private quotaUpdated = 0;
   private collecting?: Promise<QuotaWindow[]>;
+  private modelCache?: DiscoveredModels;
+  private modelsUpdated = 0;
+  private collectingModels?: Promise<DiscoveredModels>;
   private constructor(readonly projectRoot: string, public doctor: DoctorReport, readonly options: OrchestratorOptions) {
     this.config = loadConfig(projectRoot, doctor);
     this.store = new Store(projectRoot);
@@ -924,6 +927,21 @@ export class DrongoOrchestrator {
         if (this.config === config) this.collecting = undefined;
       });
     return this.collecting;
+  }
+  async discoverModels(force = false): Promise<DiscoveredModels> {
+    if (!force && this.modelCache && Date.now() - this.modelsUpdated < 60_000) return this.modelCache;
+    if (this.collectingModels) return this.collectingModels;
+    const endpoints = this.config.profiles.map(p => p.endpoint).filter((e): e is string => !!e);
+    this.collectingModels = probeModels({ endpoints })
+      .then(models => {
+        this.modelCache = models;
+        this.modelsUpdated = Date.now();
+        return models;
+      })
+      .finally(() => {
+        this.collectingModels = undefined;
+      });
+    return this.collectingModels;
   }
   getUsageSummary(): UsageSummary {
     const empty = () => ({
