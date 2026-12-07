@@ -370,26 +370,72 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                     const report = profile.lastVerify?.[role];
                     const key = `${profile.id}:${role}`;
                     const running = verifyingKey === key;
+                    const isDryRunOnly =
+                      report?.grade === 'degraded' &&
+                      report.checks.length > 0 &&
+                      report.checks.every((c) => c.status === 'pass' || c.id === 'live');
+                    const failDetail =
+                      report?.grade === 'fail'
+                        ? report.checks.find((c) => c.status === 'fail')?.message
+                        : undefined;
+                    const badgeClass = !report
+                      ? ''
+                      : isDryRunOnly
+                        ? 'info'
+                        : report.grade;
+                    const statusLabel = !report
+                      ? t('verifyUnverified')
+                      : report.grade === 'pass'
+                        ? t('verifyPass')
+                        : isDryRunOnly
+                          ? t('verifyDryRun')
+                          : report.grade === 'fail'
+                            ? t('verifyFail')
+                            : t('verifyDegraded');
+                    const tooltip = report
+                      ? report.checks.map((c) => `${c.id}: ${c.status} — ${c.message}`).join('\n')
+                      : undefined;
                     return (
-                      <div
-                        key={role}
-                        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
-                      >
-                        <span className={`badge ${report?.grade ?? ''}`}>
-                          {report?.grade === 'pass' ? (
-                            <CheckCircle2 size={11} />
-                          ) : report?.grade === 'fail' ? (
-                            <ShieldAlert size={11} />
-                          ) : null}
-                          {role} · {report?.grade ?? 'unverified'}
-                        </span>
-                        <button
-                          className="btn btn-xs"
-                          disabled={running}
-                          onClick={() => void onVerifyAgent(profile.id, role, liveVerify)}
+                      <div key={role} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        <div
+                          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
                         >
-                          {running ? t('verifyingBtn') : `${t('verifyBtn')} ${role}`}
-                        </button>
+                          <span className={`badge ${badgeClass}`} title={tooltip}>
+                            {report?.grade === 'pass' || isDryRunOnly ? (
+                              <CheckCircle2 size={11} />
+                            ) : report?.grade === 'fail' ? (
+                              <ShieldAlert size={11} />
+                            ) : null}
+                            {role} · {statusLabel}
+                          </span>
+                          <button
+                            className="btn btn-xs"
+                            disabled={running}
+                            onClick={() => void onVerifyAgent(profile.id, role, liveVerify)}
+                          >
+                            {running ? t('verifyingBtn') : `${t('verifyBtn')} ${role}`}
+                          </button>
+                        </div>
+                        {isDryRunOnly && (
+                          <div style={{ fontSize: 11, color: 'var(--ink-muted)', paddingLeft: 2 }}>
+                            {t('verifyDryRunHint')}
+                          </div>
+                        )}
+                        {failDetail && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: 'var(--rose)',
+                              paddingLeft: 2,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title={failDetail}
+                          >
+                            {failDetail}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

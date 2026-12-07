@@ -36,15 +36,23 @@ export function prompt(i: AttemptInput) {
   return [i.instructions, i.prompt].filter(Boolean).join('\n\n');
 }
 function fallbackBinary(binary: string): string | undefined {
-  if (binary !== 'agy') return undefined;
-  const candidates = process.platform === 'win32'
-    ? [
-        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : '',
-        join(homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
-        join(homedir(), '.local', 'bin', 'agy.exe')
-      ]
-    : [join(homedir(), '.local', 'bin', 'agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy'];
-  return candidates.find(p => p && existsSync(p));
+  if (process.platform === 'win32') {
+    if (binary !== 'agy') return undefined;
+    const candidates = [
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : '',
+      join(homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+      join(homedir(), '.local', 'bin', 'agy.exe')
+    ];
+    return candidates.find(p => p && existsSync(p));
+  }
+  const candidates = [
+    join(homedir(), '.local', 'bin', binary),
+    join('/opt/homebrew/bin', binary),
+    join('/usr/local/bin', binary),
+    join(homedir(), '.npm-global', 'bin', binary),
+    join(homedir(), '.volta', 'bin', binary),
+  ];
+  return candidates.find(p => existsSync(p));
 }
 export function cliAdapter(kind: AdapterKind, binary: string, build: (i: AttemptInput) => Omit<CommandSpec, 'command'>, parse: (data: Record<string, unknown>) => AdapterEvent[]): AgentAdapter {
   const resolveCmd = (configured?: string) => {

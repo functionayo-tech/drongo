@@ -1,7 +1,76 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from 'electron';
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+/**
+ * macOS GUI apps launched from Finder/Spotlight inherit a minimal launchd PATH
+ * (/usr/bin:/bin:/usr/sbin:/sbin), missing Homebrew, nvm, volta, npm global, and ~/.local/bin.
+ * Hydrate PATH once at startup before discovering local agent CLIs.
+ */
+function hydrateUnixPath() {
+  if (process.platform === 'win32') return;
+  const home = homedir();
+  const candidates = [];
+
+  try {
+    const userShell = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
+    const out = execFileSync(userShell, ['-lc', 'printf "__DRONGO_PATH__%s__END__" "$PATH"'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const match = out.match(/__DRONGO_PATH__(.*?)__END__/);
+    if (match?.[1]) {
+      candidates.push(...match[1].split(delimiter));
+    }
+  } catch {
+    // Fall back to well-known developer bin directories below.
+  }
+
+  candidates.push(...(process.env.PATH || '').split(delimiter));
+  candidates.push(
+    join(home, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/local/sbin',
+    join(home, '.npm-global', 'bin'),
+    join(home, '.volta', 'bin'),
+    join(home, '.bun', 'bin'),
+    join(home, 'Library', 'pnpm'),
+    join(home, '.local', 'share', 'pnpm'),
+    join(home, '.asdf', 'shims'),
+    join(home, '.mise', 'shims'),
+  );
+
+  const nvmDir = join(home, '.nvm', 'versions', 'node');
+  if (existsSync(nvmDir)) {
+    try {
+      const versions = readdirSync(nvmDir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      if (versions[0]) candidates.push(join(nvmDir, versions[0], 'bin'));
+    } catch {
+      // ignore
+    }
+  }
+
+  const seen = new Set();
+  const merged = [];
+  for (const dir of candidates) {
+    const clean = dir?.trim();
+    if (!clean || seen.has(clean)) continue;
+    if (clean.startsWith('/') && !existsSync(clean)) continue;
+    seen.add(clean);
+    merged.push(clean);
+  }
+  if (merged.length > 0) {
+    process.env.PATH = merged.join(delimiter);
+  }
+}
+
+hydrateUnixPath();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const bundledRoot = join(__dirname, 'app-bundle');
