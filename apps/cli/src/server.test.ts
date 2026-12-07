@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -56,7 +56,7 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   });
   assert.equal(badHost, 403);
   const boot = (await (await get('/api/bootstrap')).json()) as BootstrapResponse;
-  assert.equal(boot.projectRoot, root);
+  assert.equal(boot.projectRoot, realpathSync(root));
   assert.ok(boot.csrfToken.length >= 32);
   const headers = {
     'x-drongo-csrf': boot.csrfToken,

@@ -1,0 +1,120 @@
+name: Release Desktop App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Package Windows Installer & Portable Zip
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run package:win:local --workspace=@drongo/desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drongo-windows
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (arm64 + x64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Package macOS DMG & Zip
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run package:mac --workspace=@drongo/desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drongo-macos
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 Checksums
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum Drongo-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat <<'EOF' > /tmp/release-notes.md
+          ## Drongo Desktop & Multi-Agent Coding Studio
+
+          Vendor-neutral multi-agent coding studio — **One smart Lead, specialized Workers, independent Verification.**
+
+          ### Downloads
+
+          | Platform | Architecture | Installer / Archive |
+          |---|---|---|
+          | **Windows** | x64 | `Drongo-*-win-x64-setup.exe` (Installer) · `Drongo-*-win-x64.zip` (Portable) |
+          | **macOS** | Apple Silicon (`arm64`) | `Drongo-*-mac-arm64.dmg` · `Drongo-*-mac-arm64.zip` |
+          | **macOS** | Intel (`x64`) | `Drongo-*-mac-x64.dmg` · `Drongo-*-mac-x64.zip` |
+          | **Checksums** | All | `SHA256SUMS.txt` |
+
+          > **Unsigned Build Notice**
+          > - **macOS**: If Gatekeeper warns that the app is from an unidentified developer, open Terminal after dragging `Drongo.app` to `/Applications` and run:
+          >   ```bash
+          >   xattr -cr /Applications/Drongo.app
+          >   ```
+          > - **Windows**: Click **More info → Run anyway** if SmartScreen prompts on first launch.
+
+          ### Highlights
+          - **5 Built-in Adapters**: OpenAI Codex CLI, Claude Code CLI, Antigravity CLI (`agy`), Gemini CLI, and OpenAI-compatible HTTP APIs (OpenAI / DeepSeek / OpenRouter / Ollama / Magpie).
+          - **Calm Desktop Workspace**: Isolated **Projects → Tasks** tree (rename, remove without touching disk, task archive/restore), live per-agent Context Window Meters, hybrid HTML+SVG Flow Canvas, Dark & Light themes, EN / 中文 toggle.
+          - **Live Quotas & Cost Ledger**: Exact Codex 5h/weekly `%`, Antigravity `agy /statusline` exact `%`, local activity tracking, and Magpie/OpenUsage bridges.
+          - **Layered `agent.md` Studio**: 6-layer prompt compilation with live inspector and read-only preservation of native `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`.
+          - **Agent-Native**: Full JSON/JSONL CLI (`drongo agent`) and zero-dep stdio MCP server (`drongo mcp`).
+          EOF
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "Drongo $TAG" \
+              --notes-file /tmp/release-notes.md
+          fi

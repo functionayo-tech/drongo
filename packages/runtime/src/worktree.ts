@@ -44,10 +44,14 @@ export function git(cwd: string, args: string[], input?: string) {
   if (r.error || r.status !== 0) throw r.error ?? new Error(r.stderr.trim() || 'Git failed');
   return r.stdout;
 }
+function canonicalPath(p: string): string {
+  const resolved = realpathSync.native(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 export class WorktreeManager {
   readonly root: string;
   constructor(root: string) {
-    this.root = realpathSync(root);
+    this.root = realpathSync.native(root);
   }
   private path(id: string) {
     return checkedPath(this.root, '.drongo/runtime/worktrees', safeId(id));
@@ -61,7 +65,7 @@ export class WorktreeManager {
     let baseSha: string | undefined,
       repository = false;
     try {
-      repository = realpathSync(git(this.root, ['rev-parse', '--show-toplevel']).trim()) === this.root;
+      repository = canonicalPath(git(this.root, ['rev-parse', '--show-toplevel']).trim()) === canonicalPath(this.root);
       if (repository) baseSha = git(this.root, ['rev-parse', '--verify', 'HEAD']).trim();
     } catch {/* An unborn repository has no baseline commit. */}
     if (baseSha) {
