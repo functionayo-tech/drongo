@@ -29,7 +29,7 @@ Inspired by **DeepSeek's Super-agent** (Router–Worker decoupling, attention bu
 
 - **Zero Hardcoding, Verifiable Roles** — Assign *any* CLI or HTTP model as **Lead (Commander)**, **Worker** (`backend` / `frontend` / `docs` / `tests` / `trivial`), or **Verifier**. Run `drongo verify` to check connectivity, permissions, structured output, and blind review integrity before dispatching real work.
 - **Host-Observed Verification Gates** — Verifiers never take a worker's word for "tests passed." Drongo runs objective commands (`typecheck`, `test`, custom gates) in a secret-stripped environment, triggers bounded rework on `REJECT`, and merges only verified commits.
-- **5 Built-in Adapters Out of the Box** — **Codex CLI**, **Claude Code CLI**, **Antigravity CLI (`agy`)**, **Gemini CLI**, and **OpenAI-compatible HTTP APIs** (OpenAI, DeepSeek, OpenRouter, Ollama, and **Magpie** gateway).
+- **7 Built-in Adapters Out of the Box** — **Codex CLI**, **Claude Code CLI**, **Antigravity CLI (`agy`)**, **Gemini CLI**, **OpenCode CLI**, **Pi CLI (`pi`)**, and **OpenAI-compatible HTTP APIs** (OpenAI, DeepSeek, OpenRouter, Ollama, and **Magpie** gateway).
 - **Layered `agent.md` Studio** — Customize global (`~/.config/drongo/`) and per-project (`.drongo/`) instructions by role or agent with a live **Compiled Prompt Inspector** — without ever modifying existing `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` files.
 - **Native Desktop App + Agent CLI + MCP** — Use Drongo yourself as a clean Electron desktop app (Windows / macOS / Linux, Light & Dark, EN / 中文, isolated multi-project workspaces & task archiving), **or** expose your entire verified team to external agents via `drongo agent` and `drongo mcp`.
 

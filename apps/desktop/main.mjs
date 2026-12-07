@@ -6,25 +6,41 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /**
- * macOS GUI apps launched from Finder/Spotlight inherit a minimal launchd PATH
- * (/usr/bin:/bin:/usr/sbin:/sbin), missing Homebrew, nvm, volta, npm global, and ~/.local/bin.
- * Hydrate PATH once at startup before discovering local agent CLIs.
+ * macOS GUI apps launched from Finder/Spotlight inherit a minimal launchd environment
+ * (stripped PATH and no user shell proxy/gateway vars). Hydrate PATH and key proxy/gateway
+ * env vars from the user's login shell once at startup before discovering local agent CLIs.
  */
-function hydrateUnixPath() {
+function hydrateUnixEnvironment() {
   if (process.platform === 'win32') return;
   const home = homedir();
   const candidates = [];
+  const inheritKeys = [
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'MAGPIE_BASE_URL', 'MAGPIE_URL', 'DRONGO_MAGPIE_URL',
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_BASE_URL',
+    'XDG_CONFIG_HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+  ];
 
   try {
     const userShell = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
-    const out = execFileSync(userShell, ['-lc', 'printf "__DRONGO_PATH__%s__END__" "$PATH"'], {
+    const script = [
+      'printf "__DRONGO_PATH__%s__END__\\n" "$PATH"',
+      ...inheritKeys.map((k) => `printf "__DRONGO_ENV__${k}=%s__END__\\n" "\${${k}:-}"`),
+    ].join('; ');
+    const out = execFileSync(userShell, ['-lc', script], {
       encoding: 'utf8',
       timeout: 2500,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const match = out.match(/__DRONGO_PATH__(.*?)__END__/);
-    if (match?.[1]) {
-      candidates.push(...match[1].split(delimiter));
+    const pathMatch = out.match(/__DRONGO_PATH__(.*?)__END__/);
+    if (pathMatch?.[1]) {
+      candidates.push(...pathMatch[1].split(delimiter));
+    }
+    for (const key of inheritKeys) {
+      if (process.env[key]) continue;
+      const m = out.match(new RegExp(`__DRONGO_ENV__${key}=(.*?)__END__`));
+      if (m?.[1]) process.env[key] = m[1];
     }
   } catch {
     // Fall back to well-known developer bin directories below.
@@ -70,7 +86,7 @@ function hydrateUnixPath() {
   }
 }
 
-hydrateUnixPath();
+hydrateUnixEnvironment();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const bundledRoot = join(__dirname, 'app-bundle');

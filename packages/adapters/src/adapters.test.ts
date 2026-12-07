@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterKind, AgentProfile, RoleKind, UsageRecord } from '@drongo/protocol';
-import { adapters, collectLiveQuotas, runDoctor, verifyWithAdapter } from './index.js';
+import { adapters, collectLiveQuotas, extractJsonObject, extractUnifiedDiff, runDoctor, verifyWithAdapter } from './index.js';
 const profile = (adapter: AdapterKind): AgentProfile => ({
   id: 'test',
   name: 'test',
@@ -383,4 +383,34 @@ test('Claude receives its private prompt file and incomplete streams fail admiss
   assert.equal(existsSync(result.text), false);
   writeFileSync(file, 'console.log(JSON.stringify({type:"system",subtype:"init"}));');
   assert.equal((await adapters.claude.runAttempt(input)).ok, false);
+});
+test('OpenCode and Pi adapters parse JSONL streams, usage and resilient verify outputs', () => {
+  const ocCmd = adapters.opencode.buildCommand({ profile: { ...profile('opencode'), model: 'moonshot/kimi-k3' }, cwd: '.', prompt: 'hello', sessionRef: 'ses_1' });
+  assert.deepEqual(ocCmd.args.slice(0, 5), ['run', '--format', 'json', '--model', 'moonshot/kimi-k3']);
+  assert.ok(ocCmd.args.includes('--session') && ocCmd.args.includes('ses_1'));
+  const ocEvents = [
+    JSON.stringify({ type: 'step_start', sessionID: 'ses_1' }),
+    JSON.stringify({ type: 'text', part: { text: 'Done' } }),
+    JSON.stringify({ type: 'step_finish', part: { reason: 'stop', cost: 0.002, tokens: { input: 100, output: 20, cache: { read: 10, write: 0 } } } })
+  ].flatMap(line => adapters.opencode.parseEventLine(line));
+  assert.equal(ocEvents[0].kind, 'session.started');
+  assert.equal(ocEvents[1].text, 'Done');
+  assert.equal(ocEvents[2].terminal, true);
+  assert.equal(ocEvents[2].usage?.inputTokens, 100);
+  assert.equal(ocEvents[2].usage?.costUsd, 0.002);
+
+  const piCmd = adapters.pi.buildCommand({ profile: { ...profile('pi'), model: 'openai/gpt-6' }, cwd: '.', prompt: 'fix' });
+  assert.deepEqual(piCmd.args.slice(0, 6), ['--mode', 'json', '-p', '--no-session', '--model', 'openai/gpt-6']);
+  const piEvents = [
+    JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hi' } }),
+    JSON.stringify({ type: 'agent_end', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Hi there' }], usage: { input: 50, output: 12, cost: { total: 0.001 } }, model: 'openai/gpt-6' }], error: null })
+  ].flatMap(line => adapters.pi.parseEventLine(line));
+  assert.equal(piEvents[0].kind, 'message.delta');
+  assert.equal(piEvents[1].kind, 'message.final');
+  assert.equal(piEvents[1].terminal, true);
+  assert.equal(piEvents[1].text, 'Hi there');
+  assert.equal(piEvents[1].usage?.outputTokens, 12);
+
+  assert.deepEqual(extractJsonObject('Sure, here is the JSON:\n```json\n{"A":"PASS","B":"REJECT"}\n```'), { A: 'PASS', B: 'REJECT' });
+  assert.match(extractUnifiedDiff('Here is the patch:\n```diff\n--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1 +1 @@\n-hello\n+welcome\n```'), /^--- a\/greeting\.txt/);
 });

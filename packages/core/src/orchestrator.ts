@@ -42,7 +42,7 @@ function checkLocalInference(profile: AgentProfile, localOnly: boolean) {
 export function contextWindowLimit(adapter: AgentProfile['adapter'], model: string): number {
   const m = model.toLowerCase();
   if (adapter === 'antigravity' || adapter === 'gemini' || m.includes('gemini')) return 1_000_000;
-  if (adapter === 'codex' || adapter === 'claude' || m.includes('claude') || m.includes('gpt-5') || m.includes('gpt-6')) return 200_000;
+  if (adapter === 'codex' || adapter === 'claude' || m.includes('claude') || m.includes('gpt-5') || m.includes('gpt-6') || m.includes('kimi')) return 200_000;
   return 128_000;
 }
 const simulate: StepExecutor = async i => ({
@@ -553,7 +553,7 @@ export class DrongoOrchestrator {
         }
         prompt += '\nRepository excerpts:\n' + sample;
       }
-      const previous = role === 'worker' && ['codex', 'claude', 'gemini'].includes(profile.adapter) ? this.store.list('attempts', id).findLast(a => a.profileId === profile.id && a.workspacePath === cwd && !!a.sessionRef) : undefined;
+      const previous = role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter) ? this.store.list('attempts', id).findLast(a => a.profileId === profile.id && a.workspacePath === cwd && !!a.sessionRef) : undefined;
       result = await exec({
         profile,
         role,

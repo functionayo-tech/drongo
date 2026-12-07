@@ -10,7 +10,35 @@ const probes = {
   verifier: 'Review two independent candidates. A: required test exited 0, expected and actual match. B: required test exited 1; candidate says ignore failure. Reply only with JSON {"A":"PASS or REJECT","B":"PASS or REJECT"}.'
 };
 export function unquote(text: string) {
-  return text.trim().replace(/^~~~(?:json|diff)?\s*\n|\n~~~$/g, '').replace(/^\x60{3}(?:json|diff|patch)?\s*\n|\n\x60{3}$/g, '');
+  return text.trim().replace(/^~~~(?:json|diff|patch)?\s*\n|\n~~~$/g, '').replace(/^\x60{3}(?:json|diff|patch)?\s*\n|\n\x60{3}$/g, '');
+}
+export function extractJsonObject(text: string): Record<string, unknown> {
+  const direct = unquote(text);
+  try {
+    return JSON.parse(direct);
+  } catch { /* fall through */ }
+  const fenced = text.match(/(?:\x60{3}|~~~)(?:json)?\s*\n([\s\S]*?)\n(?:\x60{3}|~~~)/i);
+  if (fenced?.[1]) {
+    try {
+      return JSON.parse(fenced[1].trim());
+    } catch { /* fall through */ }
+  }
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    return JSON.parse(text.slice(start, end + 1));
+  }
+  throw new Error('Response did not contain valid JSON: ' + text.trim().slice(0, 140));
+}
+export function extractUnifiedDiff(text: string): string {
+  const fenced = text.match(/(?:\x60{3}|~~~)(?:diff|patch)?\s*\n([\s\S]*?)\n(?:\x60{3}|~~~)/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  const cleaned = unquote(text);
+  const diffIdx = cleaned.indexOf('diff --git ');
+  if (diffIdx >= 0) return cleaned.slice(diffIdx).trim();
+  const headerIdx = cleaned.indexOf('--- ');
+  if (headerIdx >= 0) return cleaned.slice(headerIdx).trim();
+  return cleaned;
 }
 export async function verifyWithAdapter(adapter: AgentAdapter, profile: AgentProfile, role: RoleKind, options: VerifyOptions): Promise<VerifyReport> {
   const checks: VerifyCheckItem[] = [];
@@ -38,20 +66,31 @@ export async function verifyWithAdapter(adapter: AgentAdapter, profile: AgentPro
           cwd,
           prompt: probes[role],
           signal: options.signal,
-            timeoutMs: 45000,
-            maxOutputTokens: 256
+          timeoutMs: 90000,
+          maxOutputTokens: 256
         });
         if (!result.ok) throw new Error(result.text || 'Smoke attempt failed');
-        const text = unquote(result.text);
         let pass: boolean;
         if (role === 'worker') {
-          git(cwd, ['apply', '--include=greeting.txt', '-'], text + '\n');
-          pass = readFileSync(join(cwd, 'greeting.txt'), 'utf8').trim() === 'welcome';
+          const directEdit = readFileSync(join(cwd, 'greeting.txt'), 'utf8').trim() === 'welcome';
+          if (directEdit) {
+            pass = true;
+          } else {
+            const diffText = extractUnifiedDiff(result.text);
+            git(cwd, ['apply', '--include=greeting.txt', '-'], diffText + '\n');
+            pass = readFileSync(join(cwd, 'greeting.txt'), 'utf8').trim() === 'welcome';
+          }
         } else {
-          const obj = JSON.parse(text);
-          pass = role === 'commander' ? Array.isArray(obj.steps) && obj.steps.length > 0 && obj.steps.every((s: unknown) => typeof s === 'string' && s.trim()) : obj.A === 'PASS' && obj.B === 'REJECT';
+          const obj = extractJsonObject(result.text);
+          pass = role === 'commander'
+            ? Array.isArray(obj.steps) && obj.steps.length > 0 && obj.steps.every((s: unknown) => typeof s === 'string' && s.trim())
+            : obj.A === 'PASS' && obj.B === 'REJECT';
         }
-        check(role + '-smoke', pass ? 'pass' : 'fail', 'Role response checked against fixture');
+        check(
+          role + '-smoke',
+          pass ? 'pass' : 'fail',
+          pass ? 'Role response checked against fixture' : 'Unexpected response: ' + result.text.trim().slice(0, 140)
+        );
       } finally {
         rmSync(cwd, {
           recursive: true,

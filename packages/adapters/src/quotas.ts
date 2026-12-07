@@ -372,9 +372,11 @@ function normalizeExternalQuotaRows(rows: unknown[], sourceName: string, now: nu
 }
 
 async function magpieWindows(now: number): Promise<QuotaWindow[]> {
-  const base = process.env.DRONGO_MAGPIE_URL || process.env.MAGPIE_URL;
+  const configured = process.env.DRONGO_MAGPIE_URL || process.env.MAGPIE_BASE_URL || process.env.MAGPIE_URL;
+  const bases = configured ? [configured] : ['http://127.0.0.1:3425'];
+  const timeoutMs = configured ? 1500 : 500;
   const urls: string[] = [];
-  if (base) {
+  for (const base of bases) {
     const clean = base.replace(/\/+$/, '');
     urls.push(clean + '/v1/magpie/quotas', clean + '/api/quotas');
   }
@@ -382,7 +384,7 @@ async function magpieWindows(now: number): Promise<QuotaWindow[]> {
     try {
       const url = new URL(candidate);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
-      const res = await fetch(url, { signal: AbortSignal.timeout(1500), redirect: 'error' });
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
       if (!res.ok) continue;
       const data = await res.json();
       const rows = Array.isArray(data) ? data : object(data).quotas ?? object(data).data;
@@ -424,7 +426,15 @@ export async function collectLiveQuotas(profiles: PoolProfile[] = localAdapters.
   ]);
   const agyHook = kinds.has('antigravity') ? antigravityStatuslineWindows(statuslineFile, now) : [];
   const result: LocalWindow[] = [];
-  const labels = { codex: 'OpenAI Codex (Subscription)', claude: 'Claude Code', gemini: 'Gemini CLI', antigravity: 'Antigravity', 'openai-http': 'HTTP / Gateway Pool' };
+  const labels = {
+    codex: 'OpenAI Codex (Subscription)',
+    claude: 'Claude Code',
+    gemini: 'Gemini CLI',
+    antigravity: 'Antigravity',
+    opencode: 'OpenCode CLI',
+    pi: 'Pi CLI',
+    'openai-http': 'HTTP / Gateway Pool'
+  };
   const profilePools = new Map(profiles.map(p => [p.id, pool(p)]));
   for (const [poolId, p] of pools) {
     const base = { id: poolId, poolId, provider: labels[p.adapter], observedAt: new Date(now).toISOString() };
@@ -434,14 +444,16 @@ export async function collectLiveQuotas(profiles: PoolProfile[] = localAdapters.
       result.push(...agyHook.map(w => ({ ...w, id: poolId + '-' + w.id, poolId })));
     } else if (p.adapter === 'claude' && claude) {
       result.push({ ...base, ...claude, windowKind: '5h', label: '5h Window', unit: 'requests', source: 'claude-local-sessions', confidence: 'estimated' });
-    } else if (p.adapter === 'gemini' || p.adapter === 'antigravity') {
+    } else if (p.adapter === 'gemini' || p.adapter === 'antigravity' || p.adapter === 'opencode' || p.adapter === 'pi') {
       const recent = records.filter(r => r.adapter === p.adapter && (profilePools.get(r.profileId) ?? 'sub-' + r.adapter) === poolId && within5h(r.observedAt, now));
       const totalTokens = recent.reduce((sum, r) => sum + (r.inputTokens ?? 0) + (r.outputTokens ?? 0), 0);
-      const localCount = p.adapter === 'antigravity' ? agyHistory + agyConvs : gemSessions;
+      const localCount = p.adapter === 'antigravity' ? agyHistory + agyConvs : p.adapter === 'gemini' ? gemSessions : 0;
       const used = recent.length + localCount;
       const source = p.adapter === 'antigravity'
         ? (localCount > 0 ? 'antigravity-local-activity' : 'drongo-local-ledger')
-        : (localCount > 0 ? 'gemini-local-sessions' : 'drongo-local-ledger');
+        : p.adapter === 'gemini'
+          ? (localCount > 0 ? 'gemini-local-sessions' : 'drongo-local-ledger')
+          : 'drongo-local-ledger';
       result.push({
         ...base,
         used,

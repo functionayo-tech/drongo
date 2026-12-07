@@ -29,7 +29,7 @@
 
 - **零硬编码、角色可校验**：绝不把任何厂商写死为“老板”或“员工”。任意 CLI 或 HTTP 模型都可配置为主控（Lead）、执行（Worker，支持 `backend`/`frontend`/`docs`/`tests`/`trivial` 专长路由）或验收（Verifier），派单前可通过 `drongo verify` 真实校验能力与权限边界。
 - **独立客观验收闭环**：不轻信模型口头声称的“测试通过”。Drongo 在剥离敏感密钥的独立环境运行 `typecheck` / `test` 等客观检查，验收官对照目标条款与实测证据出具 `PASS` / `REJECT` 并触发有限轮次自动返工，验过才交付。
-- **开箱内置 5 大驱动**：**Codex CLI**、**Claude Code CLI**、**Antigravity CLI (`agy`)**、**Gemini CLI** 与 **OpenAI 兼容 HTTP API**（覆盖 OpenAI、DeepSeek、OpenRouter、Ollama 与 **Magpie** 网关）。
+- **开箱内置 7 大驱动**：**Codex CLI**、**Claude Code CLI**、**Antigravity CLI (`agy`)**、**Gemini CLI**、**OpenCode CLI**、**Pi CLI (`pi`)** 与 **OpenAI 兼容 HTTP API**（覆盖 OpenAI、DeepSeek、OpenRouter、Ollama 与 **Magpie** 网关）。
 - **分层 `agent.md` 指令工作室**：支持按全局（`~/.config/drongo/`）与项目级（`.drongo/`）分别为角色或单 Agent 编写规则，并提供**最终生效指令透视预览**；严禁改动仓库原有的 `AGENTS.md`、`CLAUDE.md` 与 `GEMINI.md`。
 - **原生桌面 App + Agent CLI + MCP**：既可作为原生 Electron 桌面应用日常使用（Windows / macOS / Linux，深浅双主题、中英双语、多项目隔离、任务归档），也能通过 `drongo agent` 与 `drongo mcp` 直接给其他 AI Agent 调用。
 
@@ -97,7 +97,7 @@ drongo ui
   drongo setup agy-statusline
   ```
   启动一次 `agy` 后，在 Drongo 限额面板点「刷新」即可看到精确 5h 与周限额进度条。
-- **Magpie 网关**：启动 [yetone/magpie](https://github.com/yetone/magpie) 后配置 `DRONGO_MAGPIE_URL=http://127.0.0.1:3425`。
+- **Magpie 网关**：启动 [yetone/magpie](https://github.com/yetone/magpie) 后自动探测默认网关 `http://127.0.0.1:3425`（也可自定义 `DRONGO_MAGPIE_URL` / `MAGPIE_BASE_URL`）。
 
 ---
 

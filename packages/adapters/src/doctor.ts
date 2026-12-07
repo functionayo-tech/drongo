@@ -4,6 +4,8 @@ import { codex } from './codex.js';
 import { claude } from './claude.js';
 import { antigravity } from './antigravity.js';
 import { gemini } from './gemini.js';
+import { opencode } from './opencode.js';
+import { pi } from './pi.js';
 import { openaiHttp } from './openai-http.js';
 import type { AgentAdapter } from './types.js';
 export const adapters: Record<AdapterKind, AgentAdapter> = {
@@ -11,6 +13,8 @@ export const adapters: Record<AdapterKind, AgentAdapter> = {
   claude,
   antigravity,
   gemini,
+  opencode,
+  pi,
   'openai-http': openaiHttp
 };
 export function getInstallHint(adapter: AdapterKind, platform: NodeJS.Platform = process.platform): string {
@@ -25,6 +29,10 @@ export function getInstallHint(adapter: AdapterKind, platform: NodeJS.Platform =
         : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
     case 'gemini':
       return 'npm i -g @google/gemini-cli';
+    case 'opencode':
+      return 'npm i -g opencode-ai';
+    case 'pi':
+      return 'npm i -g @mariozechner/pi-coding-agent';
     case 'openai-http':
       return 'set OPENAI_API_KEY (or start Ollama / Magpie gateway)';
   }

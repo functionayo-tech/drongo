@@ -103,7 +103,8 @@ jobs:
           > - **Windows**: Click **More info → Run anyway** if SmartScreen prompts on first launch.
 
           ### Highlights
-          - **5 Built-in Adapters**: OpenAI Codex CLI, Claude Code CLI, Antigravity CLI (`agy`), Gemini CLI, and OpenAI-compatible HTTP APIs (OpenAI / DeepSeek / OpenRouter / Ollama / Magpie).
+          - **7 Built-in Adapters**: OpenAI Codex CLI, Claude Code CLI, Antigravity CLI (`agy`), Gemini CLI, **OpenCode CLI**, **Pi CLI (`pi`)**, and OpenAI-compatible HTTP APIs (OpenAI / DeepSeek / OpenRouter / Ollama / **Magpie**).
+          - **Magpie & macOS GUI Ready**: Auto-hydrates macOS login shell `PATH` + proxy/Magpie env vars when launched from Finder/Applications, auto-probes Magpie's local gateway (`127.0.0.1:3425`), and handles prose-wrapped JSON/diff & direct file edits during live role verification.
           - **Calm Desktop Workspace**: Isolated **Projects → Tasks** tree (rename, remove without touching disk, task archive/restore), live per-agent Context Window Meters, hybrid HTML+SVG Flow Canvas, Dark & Light themes, EN / 中文 toggle.
           - **Live Quotas & Cost Ledger**: Exact Codex 5h/weekly `%`, Antigravity `agy /statusline` exact `%`, local activity tracking, and Magpie/OpenUsage bridges.
           - **Layered `agent.md` Studio**: 6-layer prompt compilation with live inspector and read-only preservation of native `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`.

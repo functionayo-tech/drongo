@@ -127,10 +127,14 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
         }
         const spec = adapter.buildCommand(input);
         const runCommand = resolveCmd(input.profile.command);
+        const childEnv = kind === 'claude'
+          ? Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE'))
+          : undefined;
         const result = await runManagedProcess({
           ...spec,
           command: runCommand,
           cwd: input.cwd,
+          env: childEnv,
           signal: input.signal,
           timeoutMs: input.timeoutMs ?? 300000,
           onStdout(line) {
@@ -157,8 +161,9 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
             if (usage[key] !== undefined) usage[key] = Math.max(0, usage[key]! - (input.previousUsage[key] ?? 0));
           }
         }
-        const ok = result.exitCode === 0 && completed && !result.timedOut && !result.cancelled && !failed;
-        const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completed ? 'Agent exited without a terminal event' : '');
+        const completedOk = completed || (kind === 'opencode' && result.exitCode === 0 && text.trim().length > 0);
+        const ok = result.exitCode === 0 && completedOk && !result.timedOut && !result.cancelled && !failed;
+        const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
         return {
           ok,
           text: ok ? text : [text, diagnostic].filter(Boolean).join('\n'),

@@ -101,7 +101,9 @@ export class InstructionEngine {
       codex: 'stdin',
       'openai-http': 'system-prompt',
       antigravity: 'system-prompt',
-      gemini: 'system-prompt'
+      gemini: 'system-prompt',
+      opencode: 'system-prompt',
+      pi: 'system-prompt'
     } as const)[profile.adapter];
     const layers: InstructionLayer[] = [this.read('global-default'), this.read('global-agent', profile.id), this.read('project-shared'), this.read('project-role', role), this.read('project-agent', profile.id)].map(({
       node,

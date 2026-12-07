@@ -6,4 +6,6 @@ export * from './codex.js';
 export * from './claude.js';
 export * from './antigravity.js';
 export * from './gemini.js';
+export * from './opencode.js';
+export * from './pi.js';
 export * from './openai-http.js';

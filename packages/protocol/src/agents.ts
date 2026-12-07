@@ -5,6 +5,8 @@ export type AdapterKind =
   | 'claude'
   | 'antigravity'
   | 'gemini'
+  | 'opencode'
+  | 'pi'
   | 'openai-http';
 
 export type SpecialtyTag =

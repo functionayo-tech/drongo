@@ -226,6 +226,8 @@ export const TeamRosterView: React.FC<TeamRosterViewProps> = ({
                 <option value="claude">Claude Code CLI</option>
                 <option value="antigravity">Antigravity CLI (agy)</option>
                 <option value="gemini">Gemini CLI</option>
+                <option value="opencode">OpenCode CLI</option>
+                <option value="pi">Pi CLI (pi-coding-agent)</option>
                 <option value="openai-http">OpenAI / Magpie / Ollama HTTP</option>
               </select>
               <input
