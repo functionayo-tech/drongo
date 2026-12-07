@@ -50,6 +50,32 @@ export function effortArgs(i: AttemptInput, kind: AdapterKind): string[] {
       return [];
   }
 }
+const effortFlagMeta: Partial<Record<AdapterKind, { helpArgs: string[]; flag: string }>> = {
+  claude: { helpArgs: ['--help'], flag: '--effort' },
+  opencode: { helpArgs: ['run', '--help'], flag: '--variant' },
+  antigravity: { helpArgs: ['--help'], flag: '--effort' },
+  pi: { helpArgs: ['--help'], flag: '--thinking' },
+};
+const effortFlagCache = new Map<string, boolean>();
+async function supportsEffortFlag(command: string, kind: AdapterKind, cwd: string): Promise<boolean> {
+  const meta = effortFlagMeta[kind];
+  if (!meta) return true;
+  const key = `${kind}:${command}`;
+  const cached = effortFlagCache.get(key);
+  if (cached !== undefined) return cached;
+  try {
+    const res = await runManagedProcess({ command, args: meta.helpArgs, cwd, timeoutMs: 3000 });
+    const helpText = `${res.stdout}\n${res.stderr}`;
+    const supported = new RegExp(`(?:^|[\\s,])${meta.flag}(?:$|[\\s=,<])`, 'm').test(helpText);
+    effortFlagCache.set(key, supported);
+    return supported;
+  } catch {
+    return false;
+  }
+}
+function isUnsupportedEffortFlagError(output: string, flag: string): boolean {
+  return output.includes(flag) && /unknown option|unrecognized flag|unexpected argument|flag provided but not defined|unknown flag/i.test(output);
+}
 export function prompt(i: AttemptInput) {
   return [i.instructions, i.prompt].filter(Boolean).join('\n\n');
 }
@@ -125,57 +151,86 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
       }
     },
     async runAttempt(input) {
-      let text = '',
-        sessionRef = input.sessionRef,
-        usage: Meter | undefined,
-        failed = false,
-        completed = false;
-      const spec = adapter.buildCommand(input);
       const runCommand = resolveCmd(input.profile.command);
-      const childEnv = kind === 'claude'
-        ? Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE'))
-        : undefined;
-      const result = await runManagedProcess({
-        ...spec,
-        command: runCommand,
-        cwd: input.cwd,
-        env: childEnv,
-        signal: input.signal,
-        timeoutMs: input.timeoutMs ?? 300000,
-        onStdout(line) {
-          for (const e of adapter.parseEventLine(line)) {
-            completed ||= !!e.terminal;
-            if (e.kind === 'message.delta') text += e.text ?? '';
-            if (e.kind === 'message.final' && e.text) text = e.text;
-            if (e.kind === 'error') {
-              failed = true;
-              text = e.text || 'Agent reported an error';
-            }
-            sessionRef = e.sessionRef ?? sessionRef;
-            usage = e.usage ?? usage;
-            input.onEvent?.(e);
+      const requestedEffort = input.profile.reasoningEffort;
+      const hasEffort = !!requestedEffort && requestedEffort !== 'default';
+      const meta = effortFlagMeta[kind];
+
+      const executeOnce = async (attemptInput: AttemptInput) => {
+        let text = '',
+          sessionRef = attemptInput.sessionRef,
+          usage: Meter | undefined,
+          failed = false,
+          completed = false;
+        const spec = adapter.buildCommand(attemptInput);
+        let childEnv: NodeJS.ProcessEnv | undefined;
+        if (kind === 'claude') {
+          childEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'CLAUDECODE'));
+          if (hasEffort) {
+            childEnv.CLAUDE_CODE_EFFORT_LEVEL = requestedEffort === 'xhigh' ? 'max' : requestedEffort;
           }
         }
-      });
-      const cumulativeUsage = kind === 'antigravity' ? usage : undefined;
-      if (cumulativeUsage && input.previousUsage && usage) {
-        usage = {
-          ...usage
-        };
-        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'costUsd'] as const) {
-          if (usage[key] !== undefined) usage[key] = Math.max(0, usage[key]! - (input.previousUsage[key] ?? 0));
+        const result = await runManagedProcess({
+          ...spec,
+          command: runCommand,
+          cwd: attemptInput.cwd,
+          env: childEnv,
+          signal: attemptInput.signal,
+          timeoutMs: attemptInput.timeoutMs ?? 300000,
+          onStdout(line) {
+            for (const e of adapter.parseEventLine(line)) {
+              completed ||= !!e.terminal;
+              if (e.kind === 'message.delta') text += e.text ?? '';
+              if (e.kind === 'message.final' && e.text) text = e.text;
+              if (e.kind === 'error') {
+                failed = true;
+                text = e.text || 'Agent reported an error';
+              }
+              sessionRef = e.sessionRef ?? sessionRef;
+              usage = e.usage ?? usage;
+              attemptInput.onEvent?.(e);
+            }
+          }
+        });
+        const cumulativeUsage = kind === 'antigravity' ? usage : undefined;
+        if (cumulativeUsage && attemptInput.previousUsage && usage) {
+          usage = {
+            ...usage
+          };
+          for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'costUsd'] as const) {
+            if (usage[key] !== undefined) usage[key] = Math.max(0, usage[key]! - (attemptInput.previousUsage[key] ?? 0));
+          }
         }
-      }
-      const completedOk = completed || (kind === 'opencode' && result.exitCode === 0 && text.trim().length > 0);
-      const ok = result.exitCode === 0 && completedOk && !result.timedOut && !result.cancelled && !failed;
-      const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
-      return {
-        ok,
-        text: ok ? text : [text, diagnostic].filter(Boolean).join('\n'),
-        sessionRef,
-        usage,
-        cumulativeUsage
+        const completedOk = completed || (kind === 'opencode' && result.exitCode === 0 && text.trim().length > 0);
+        const ok = result.exitCode === 0 && completedOk && !result.timedOut && !result.cancelled && !failed;
+        const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
+        return {
+          ok,
+          text: ok ? text : [text, diagnostic].filter(Boolean).join('\n'),
+          sessionRef,
+          usage,
+          cumulativeUsage
+        };
       };
+
+      const withoutEffort = (): AttemptInput => ({
+        ...input,
+        profile: { ...input.profile, reasoningEffort: 'default' }
+      });
+
+      if (hasEffort && meta) {
+        const supported = await supportsEffortFlag(runCommand, kind, input.cwd);
+        if (!supported) {
+          return executeOnce(withoutEffort());
+        }
+        const first = await executeOnce(input);
+        if (!first.ok && isUnsupportedEffortFlagError(first.text, meta.flag)) {
+          effortFlagCache.set(`${kind}:${runCommand}`, false);
+          return executeOnce(withoutEffort());
+        }
+        return first;
+      }
+      return executeOnce(input);
     },
     verify(profile, role, options) {
       return verifyWithAdapter(adapter, profile, role, options);

@@ -548,3 +548,44 @@ test('discoverModels parses CLI outputs, local caches, and mock Magpie /v1/model
   assert.ok(discovered['openai-http'].some(m => m.id === 'kimi-k3.1-pro'));
   assert.equal(discovered.codex[0].id, 'default');
 });
+test('CLI adapters omit unsupported effort/variant flags detected via --help or runtime error', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-effort-fallback-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  const makeMock = (name: string, code: string) => {
+    const file = join(cwd, name + '.cjs');
+    const wrapper = process.platform === 'win32' ? join(cwd, name + '.cmd') : join(cwd, name);
+    writeFileSync(file, code);
+    writeFileSync(wrapper, process.platform === 'win32' ? `@"${process.execPath}" "%~dp0\\${name}.cjs" %*` : `#!/bin/sh\nexec "${process.execPath}" "${file}" "$@"\n`, { mode: 0o700 });
+    return wrapper;
+  };
+
+  // 1. Older Claude CLI (2.0.29): --help has no --effort; must skip --effort and pass CLAUDE_CODE_EFFORT_LEVEL env.
+  const oldClaude = makeMock('old-claude', `
+    if (process.argv.includes('--help')) { console.log('Usage: claude -p --model <m>'); process.exit(0); }
+    if (process.argv.includes('--effort')) { console.error("error: unknown option '--effort'"); process.exit(1); }
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'env=' + (process.env.CLAUDE_CODE_EFFORT_LEVEL || '') }));
+  `);
+  const claudeRes = await adapters.claude.runAttempt({
+    profile: { ...profile('claude'), command: oldClaude, reasoningEffort: 'high' },
+    cwd,
+    prompt: 'hello',
+  });
+  assert.equal(claudeRes.ok, true, claudeRes.text);
+  assert.equal(claudeRes.text, 'env=high');
+
+  // 2. OpenCode CLI (v2.2.7): --help mentions --variant misleadingly or errors at runtime -> must retry without --variant.
+  const oldOpenCode = makeMock('old-opencode', `
+    if (process.argv.includes('--help')) { console.log('Usage: opencode run --variant <v>'); process.exit(0); }
+    if (process.argv.includes('--variant')) { console.error('ERROR Unrecognized flag: --variant in command opencode run'); process.exit(1); }
+    console.log(JSON.stringify({ type: 'text', part: { text: 'ok-without-variant' } }));
+    console.log(JSON.stringify({ type: 'step_finish', part: { reason: 'stop' } }));
+  `);
+  const ocRes = await adapters.opencode.runAttempt({
+    profile: { ...profile('opencode'), command: oldOpenCode, reasoningEffort: 'high' },
+    cwd,
+    prompt: 'hello',
+  });
+  assert.equal(ocRes.ok, true, ocRes.text);
+  assert.equal(ocRes.text, 'ok-without-variant');
+});
