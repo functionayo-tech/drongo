@@ -1,6 +1,6 @@
 {
   "name": "drongo-monorepo",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Drongo — Vendor-neutral multi-agent coding orchestrator and visual studio",
   "type": "module",
