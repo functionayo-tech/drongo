@@ -429,7 +429,7 @@ test('App displays live thinking, tool calls, and errors inside the main chat th
       profileId: 'codex',
       adapter: 'codex',
       model: 'gpt-6.2-astra',
-      leaseEpoch: 1,
+      leaseEpoch: 2,
       outcome: 'running',
       startedAt: now,
     }],
@@ -437,9 +437,13 @@ test('App displays live thinking, tool calls, and errors inside the main chat th
     history: { steps: [], attempts: [], verdicts: [] },
     usageRecords: [],
     events: [
-      { v: 1, seq: 1, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 1, source: 'agent_reported', kind: 'thinking.delta', observedAt: now, payload: { summary: 'Checking auth routes and form validation' } },
-      { v: 1, seq: 2, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 1, source: 'agent_reported', kind: 'tool.started', observedAt: now, payload: { detail: { name: 'Bash', input: { command: 'npm test' } } } },
-      { v: 1, seq: 3, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 1, source: 'host_observed', kind: 'error', observedAt: now, payload: { summary: 'TypeScript error in LoginForm.tsx' } },
+      // Historical failed round BEFORE retry (no epoch, simulating legacy SQLite events)
+      { v: 1, seq: 1, runId: activeRunId, source: 'host_observed', kind: 'state.changed', observedAt: now, payload: { state: 'failed', error: 'OLD_ROUND_ERROR_SHOULD_NOT_APPEAR' } },
+      { v: 1, seq: 2, runId: activeRunId, source: 'host_observed', kind: 'state.changed', observedAt: now, payload: { state: 'planning' } },
+      // Current round events
+      { v: 1, seq: 3, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 2, source: 'agent_reported', kind: 'thinking.delta', observedAt: now, payload: { summary: 'Checking auth routes and form validation' } },
+      { v: 1, seq: 4, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 2, source: 'agent_reported', kind: 'tool.started', observedAt: now, payload: { detail: { name: 'Bash', input: { command: 'npm test' } } } },
+      { v: 1, seq: 5, runId: activeRunId, stepId, attemptId: 'att-1', epoch: 2, source: 'host_observed', kind: 'error', observedAt: now, payload: { summary: 'TypeScript error in LoginForm.tsx' } },
     ],
   };
 
@@ -484,4 +488,5 @@ test('App displays live thinking, tool calls, and errors inside the main chat th
   assert.match(text, /Checking auth routes and form validation/);
   assert.match(text, /Bash · npm test/);
   assert.match(text, /TypeScript error in LoginForm\.tsx/);
+  assert.doesNotMatch(text, /OLD_ROUND_ERROR_SHOULD_NOT_APPEAR/);
 });

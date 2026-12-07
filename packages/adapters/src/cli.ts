@@ -206,7 +206,7 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
         const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
         return {
           ok,
-          text: ok ? text : [text, diagnostic].filter(Boolean).join('\n'),
+          text: ok ? text : (failed && text ? [text, diagnostic] : [diagnostic, text]).filter(Boolean).join('\n'),
           sessionRef,
           usage,
           cumulativeUsage

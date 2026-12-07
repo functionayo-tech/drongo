@@ -25,16 +25,25 @@ export const claude = cliAdapter('claude', 'claude', i => {
     }];
   }
   const msg = object(d.message);
-  if (Array.isArray(msg.content)) return msg.content.map(object).flatMap<AdapterEvent>(b => {
-    if (b.type === 'tool_use') return [{ kind: 'tool.started', detail: b }];
-    if (b.type === 'tool_result') return [{ kind: 'tool.finished', detail: b }];
-    if (b.type === 'thinking') {
-      const thought = str(b.thinking) ?? str(b.text);
-      return thought ? [{ kind: 'thinking.delta', text: thought }] : [];
+  if (Array.isArray(msg.content)) {
+    if (d.type === 'user') {
+      return msg.content.map(object).flatMap<AdapterEvent>(b =>
+        b.type === 'tool_result' ? [{ kind: 'tool.finished', detail: b }] : []
+      );
     }
-    if (b.type === 'text' && typeof b.text === 'string') return [{ kind: 'message.delta', text: b.text, detail: b }];
-    return [];
-  });
+    if (d.type === 'assistant') {
+      return msg.content.map(object).flatMap<AdapterEvent>(b => {
+        if (b.type === 'tool_use') return [{ kind: 'tool.started', detail: b }];
+        if (b.type === 'tool_result') return [{ kind: 'tool.finished', detail: b }];
+        if (b.type === 'thinking') {
+          const thought = str(b.thinking) ?? str(b.text);
+          return thought ? [{ kind: 'thinking.delta', text: thought }] : [];
+        }
+        if (b.type === 'text' && typeof b.text === 'string') return [{ kind: 'message.delta', text: b.text, detail: b }];
+        return [];
+      });
+    }
+  }
   if (d.type === 'stream_event') {
     const delta = object(object(d.event).delta);
     if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {

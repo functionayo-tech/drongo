@@ -269,6 +269,10 @@ export class DrongoOrchestrator {
     };
   }
   private event(runId: string, kind: AgentEvent['kind'], payload: AgentEvent['payload'], attempt?: Attempt, source: AgentEvent['source'] = 'host_observed') {
+    let epoch = attempt?.leaseEpoch;
+    if (epoch === undefined) {
+      try { epoch = this.store.get('runs', runId).leaseEpoch; } catch { /* ignore */ }
+    }
     const event = this.store.appendEvent({
       v: 1,
       runId,
@@ -278,7 +282,7 @@ export class DrongoOrchestrator {
       observedAt: now(),
       attemptId: attempt?.id,
       stepId: attempt?.stepId,
-      epoch: attempt?.leaseEpoch
+      epoch
     });
     this.bus.emit(runId, event);
   }

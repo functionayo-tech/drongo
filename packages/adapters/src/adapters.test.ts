@@ -610,4 +610,13 @@ test('adapters normalize thinking and reasoning blocks into thinking.delta event
     adapters.antigravity.parseEventLine(JSON.stringify({ type: 'step_update', step_update: { step_type: 'thinking', thinking: 'Review diff' } }))[0]?.kind,
     'thinking.delta'
   );
+  // Claude user/subagent text messages must NOT be emitted as assistant message.delta.
+  assert.deepEqual(
+    adapters.claude.parseEventLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'Explore the repository at /tmp/worktree' }] } })),
+    []
+  );
+  assert.equal(
+    adapters.claude.parseEventLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } }))[0]?.kind,
+    'tool.finished'
+  );
 });

@@ -106,10 +106,27 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
     const currentAttemptEpochs = activeRun.attempts.map((a) => a.leaseEpoch);
     const minEpoch = currentAttemptEpochs.length
       ? Math.min(...currentAttemptEpochs)
-      : (activeRun.steps[0]?.sessionStartEpoch ?? 0);
+      : (activeRun.steps[0]?.sessionStartEpoch ?? activeRun.run.leaseEpoch);
+
+    // Find the start boundary of the current round so stale run-level errors from earlier
+    // retried/edited rounds (including legacy events lacking epoch) never leak into this round.
+    let roundStartSeq = 0;
+    for (const ev of activeRun.events) {
+      if (
+        ev.kind === 'state.changed' &&
+        (ev.payload.state === 'planning' || ev.payload.state === 'queued')
+      ) {
+        roundStartSeq = ev.seq;
+      }
+    }
+    const firstStepSeq = activeRun.events.find((ev) => ev.stepId && currentStepIds.has(ev.stepId))?.seq;
+    if (firstStepSeq !== undefined && firstStepSeq < roundStartSeq) {
+      roundStartSeq = firstStepSeq;
+    }
 
     const scopedEvents = activeRun.events.filter((ev) => {
       if (ev.stepId) return currentStepIds.has(ev.stepId);
+      if (ev.seq < roundStartSeq) return false;
       if (ev.epoch !== undefined) return ev.epoch >= minEpoch;
       return true;
     });
@@ -171,7 +188,11 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
         } else if (!loose.some((e) => e.text === text)) {
           loose.push({ seq: ev.seq, text });
         }
-      } else if (ev.kind === 'state.changed' && asStr(ev.payload.state) === 'failed') {
+      } else if (
+        ev.kind === 'state.changed' &&
+        asStr(ev.payload.state) === 'failed' &&
+        activeRun.run.state === 'failed'
+      ) {
         const reason = asStr(ev.payload.error) ?? asStr(ev.payload.reason);
         if (reason && !loose.some((e) => e.text === reason)) {
           issues = true;
