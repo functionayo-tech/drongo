@@ -624,3 +624,36 @@ test('adapters normalize thinking and reasoning blocks into thinking.delta event
     'tool.finished'
   );
 });
+test('gemini adapter sets GEMINI_CLI_TRUST_WORKSPACE and strips ANSI codes from diagnostics', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-gemini-env-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const makeMock = (name: string, code: string) => {
+    const file = join(cwd, name + '.cjs');
+    const wrapper = process.platform === 'win32' ? join(cwd, name + '.cmd') : join(cwd, name);
+    writeFileSync(file, code);
+    writeFileSync(wrapper, process.platform === 'win32' ? `@"${process.execPath}" "%~dp0\\${name}.cjs" %*` : `#!/bin/sh\nexec "${process.execPath}" "${file}" "$@"\n`, { mode: 0o700 });
+    return wrapper;
+  };
+  const okMock = makeMock('gemini-ok', `
+    console.log(JSON.stringify({ type: 'result', status: 'success', result: 'trust=' + (process.env.GEMINI_CLI_TRUST_WORKSPACE || '') }));
+  `);
+  const okRes = await adapters.gemini.runAttempt({
+    profile: { ...profile('gemini'), command: okMock },
+    cwd,
+    prompt: 'hello',
+  });
+  assert.equal(okRes.ok, true, okRes.text);
+  assert.equal(okRes.text, 'trust=true');
+
+  const errMock = makeMock('gemini-err', `
+    console.error('\\x1b[31mUntrusted folder error\\x1b[0m');
+    process.exit(1);
+  `);
+  const errRes = await adapters.gemini.runAttempt({
+    profile: { ...profile('gemini'), command: errMock },
+    cwd,
+    prompt: 'hello',
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.text, 'Untrusted folder error');
+});

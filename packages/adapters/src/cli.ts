@@ -76,6 +76,9 @@ async function supportsEffortFlag(command: string, kind: AdapterKind, cwd: strin
 function isUnsupportedEffortFlagError(output: string, flag: string): boolean {
   return output.includes(flag) && /unknown option|unrecognized flag|unexpected argument|flag provided but not defined|unknown flag/i.test(output);
 }
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
 export function prompt(i: AttemptInput) {
   return [i.instructions, i.prompt].filter(Boolean).join('\n\n');
 }
@@ -169,6 +172,11 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
           if (hasEffort) {
             childEnv.CLAUDE_CODE_EFFORT_LEVEL = requestedEffort === 'xhigh' ? 'max' : requestedEffort;
           }
+        } else if (kind === 'gemini') {
+          childEnv = {
+            ...process.env,
+            GEMINI_CLI_TRUST_WORKSPACE: process.env.GEMINI_CLI_TRUST_WORKSPACE ?? 'true',
+          };
         }
         const result = await runManagedProcess({
           ...spec,
@@ -203,7 +211,7 @@ export function cliAdapter(kind: AdapterKind, binary: string, build: (i: Attempt
         }
         const completedOk = completed || (kind === 'opencode' && result.exitCode === 0 && text.trim().length > 0);
         const ok = result.exitCode === 0 && completedOk && !result.timedOut && !result.cancelled && !failed;
-        const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : result.stderr.trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
+        const diagnostic = result.timedOut ? 'Agent timed out' : result.cancelled ? 'Agent cancelled' : stripAnsi(result.stderr).trim() || (!completedOk ? 'Agent exited without a terminal event' : '');
         return {
           ok,
           text: ok ? text : (failed && text ? [text, diagnostic] : [diagnostic, text]).filter(Boolean).join('\n'),

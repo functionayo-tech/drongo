@@ -110,7 +110,9 @@ export async function runManagedProcess(options: ProcessOptions) {
   const invocation = resolveCommandInvocation(options.command, options.args, env, cwd);
   const started = Date.now();
   const win = process.platform === 'win32';
-  const spawnEnv = invocation.envOverlay ? { ...(env ?? process.env), ...invocation.envOverlay } : env;
+  const electronOverlay = process.versions.electron && invocation.command === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : undefined;
+  const overlay = electronOverlay || invocation.envOverlay ? { ...electronOverlay, ...invocation.envOverlay } : undefined;
+  const spawnEnv = overlay ? { ...(env ?? process.env), ...overlay } : env;
   const child = spawn(invocation.command, invocation.args, {
     cwd,
     env: spawnEnv,
