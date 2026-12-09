@@ -1,5 +1,7 @@
 import type {
   BootstrapResponse,
+  ClarifyRunRequest,
+  ContinueRunRequest,
   CreateRunRequest,
   DeliverRunRequest,
   DiscoveredModels,
@@ -102,6 +104,16 @@ export const studioApi = {
     }),
   getRun: (runId: string) =>
     request<RunDetailSnapshot>(`/api/runs/${encodeURIComponent(runId)}`),
+  clarifyRun: (runId: string, body: ClarifyRunRequest) =>
+    request<RunDetailSnapshot>(`/api/runs/${encodeURIComponent(runId)}/clarify`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  continueRun: (runId: string, body: ContinueRunRequest) =>
+    request<RunDetailSnapshot>(`/api/runs/${encodeURIComponent(runId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   editLastPrompt: (runId: string, req: EditPromptRequest) =>
     request<RunDetailSnapshot>(`/api/runs/${encodeURIComponent(runId)}/edit-prompt`, {
       method: 'POST',

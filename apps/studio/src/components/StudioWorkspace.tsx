@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { isActiveRun } from '@drongo/protocol';
 import type {
   BossChatMessage,
+  ClarifyRunRequest,
   DeliverySummary,
   QuotaWindow,
   RunDetailSnapshot,
@@ -16,13 +18,16 @@ import {
   GitCommitHorizontal,
   Pencil,
   Play,
+  Plus,
   RotateCcw,
   ShieldCheck,
+  Square,
   Terminal,
   Workflow,
   XCircle,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
+import { ClarificationCard } from './ClarificationCard';
 import { LiveProcessCard, StepTraceEntries } from './LiveProcessCard';
 import { WorkflowGraph } from './WorkflowGraph';
 import { buildRunTrace } from '../runTrace';
@@ -39,10 +44,12 @@ interface StudioWorkspaceProps {
   autoApprovePlan: boolean;
   onToggleAutoApprove: (next: boolean) => void;
   onOpenUsageDrawer: () => void;
-  onSubmitIntent: (intent: string) => Promise<void>;
+  onSubmitIntent: (intent: string) => Promise<boolean>;
   onEditLastPrompt?: (runId: string, prompt: string) => Promise<boolean>;
   onApproveRun: (runId: string) => Promise<void>;
   onCancelRun: (runId: string) => Promise<void>;
+  onClarifyRun: (runId: string, body: ClarifyRunRequest) => Promise<void>;
+  onNewSession: () => void;
   onDeliverRun: (
     runId: string,
     action: 'merge' | 'keep-branch' | 'rework',
@@ -104,12 +111,14 @@ function renderDiff(diff: string) {
 
 function DeliverySheet({
   delivery,
+  historical = false,
   busy,
   onDeliver,
   onOpenDiffTab,
   t,
 }: {
   delivery: DeliverySummary;
+  historical?: boolean;
   busy: boolean;
   onDeliver: (action: 'merge' | 'keep-branch' | 'rework', feedback?: string) => void;
   onOpenDiffTab: () => void;
@@ -143,7 +152,7 @@ function DeliverySheet({
         </span>
       </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, paddingTop: 2 }}>
+      {!historical && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, paddingTop: 2 }}>
         <button
           className="btn btn-emerald btn-xs"
           disabled={busy || delivery.deliveredAction === 'merged'}
@@ -169,7 +178,7 @@ function DeliverySheet({
         <button className="btn btn-ghost btn-xs" onClick={onOpenDiffTab}>
           <FileDiff size={12} /> {t('showDiff')}
         </button>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -190,6 +199,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   onEditLastPrompt,
   onApproveRun,
   onCancelRun,
+  onClarifyRun,
+  onNewSession,
   onDeliverRun,
   busy,
   t,
@@ -224,6 +235,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     () => (activeRun ? buildRunTrace(activeRun) : undefined),
     [activeRun]
   );
+  const isInFlight = traceModel?.isRunning;
+  const isStoppable = activeRun && isActiveRun(activeRun.run.state);
 
   const steps = activeRun?.steps ?? [];
   const effectiveSelectedStepId = followLive
@@ -271,9 +284,8 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
   const handleSend = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || busy) return;
-    setDraft('');
-    await onSubmitIntent(trimmed);
+    if (!trimmed || busy || isInFlight) return;
+    if (await onSubmitIntent(trimmed)) setDraft('');
   };
 
   return (
@@ -336,7 +348,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
         <div className="thread-scroll">
           <div className="thread-inner">
-            {messages.length === 0 ? (
+            {messages.length === 0 && !activeRun ? (
               <div className="empty-hero">
                 <div className="brand-glyph" style={{ width: 38, height: 38, fontSize: 18, borderRadius: 11 }}>
                   D
@@ -397,6 +409,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                         {msg.deliverySummary && activeRun && (
                           <DeliverySheet
                             delivery={msg.deliverySummary}
+                            historical={lastUserIndex >= 0}
                             busy={busy}
                             onDeliver={(action, feedback) =>
                               void onDeliverRun(activeRun.run.id, action, feedback)
@@ -421,6 +434,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     selectedStepId={selectedStep?.id}
                     selectionNonce={selectionNonce}
                     onSelectStep={handleSelectStep}
+                    onStop={() => void onCancelRun(activeRun.run.id)}
                     t={t}
                   />
                 )}
@@ -441,7 +455,6 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                       </button>
                       <button
                         className="btn btn-xs"
-                        disabled={busy}
                         onClick={() => void onCancelRun(activeRun.run.id)}
                       >
                         {t('cancelRun')}
@@ -509,12 +522,21 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
 
         {/* Floating Centered Composer */}
         <div className="composer-dock">
+          {activeRun?.run.state === 'cancelled' && (
+            <div className="stopped-hint" role="status"><Square size={12} />{t('stoppedHint')}</div>
+          )}
+          {activeRun?.run.state === 'paused' && activeRun.pendingClarification && (
+            <ClarificationCard key={activeRun.pendingClarification.id} pending={activeRun.pendingClarification}
+              busy={busy} onClarify={body => void onClarifyRun(activeRun.run.id, body)}
+              onStop={() => void onCancelRun(activeRun.run.id)} t={t} />
+          )}
           <div className="composer-box">
             <textarea
               ref={composer}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder={t('composerPlaceholder')}
+              readOnly={busy || isInFlight}
+              placeholder={t(isInFlight ? 'composerRunning' : activeRun ? 'composerFollowUp' : 'composerPlaceholder')}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
                 if (e.key === 'ArrowUp' && draft === '' && lastUser && !busy) {
@@ -546,13 +568,18 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 {t('autoApprove')}
               </label>
 
-              <button
-                className="btn btn-cta btn-xs"
-                disabled={busy || !draft.trim()}
-                onClick={() => void handleSend()}
-              >
-                <ArrowUp size={13} /> {t('sendTask')}
-              </button>
+              <div className="composer-actions">
+                {activeRun && <button className="btn btn-ghost btn-xs" onClick={onNewSession}>
+                  <Plus size={13} />{t('newSession')}
+                </button>}
+                {isStoppable && <button className="btn btn-xs stop-button" onClick={() => void onCancelRun(activeRun.run.id)}>
+                  <Square size={12} />{t('stopRun')}
+                </button>}
+                <button className="btn btn-cta btn-xs" disabled={busy || isInFlight || !draft.trim()}
+                  onClick={() => void handleSend()}>
+                  <ArrowUp size={13} /> {t(activeRun ? 'sendFollowUp' : 'sendTask')}
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { countRuns } from '@drongo/protocol';
-import type { AgentEvent, Attempt, BossChatMessage, DeliverySummary, Run, RunDetailSnapshot, Step, Ticket, UsageRecord, Verdict } from '@drongo/protocol';
+import type { AgentEvent, Attempt, BossChatMessage, DeliverySummary, PendingClarification, Run, RunDetailSnapshot, Step, Ticket, UsageRecord, Verdict } from '@drongo/protocol';
 import { checkedPath } from '@drongo/runtime';
 import type { GateCommand, Workspace } from '@drongo/runtime';
 import type { QuotaUsage } from '@drongo/adapters';
@@ -20,6 +20,9 @@ export interface RunContext {
   dryRun: boolean;
   gates?: GateCommand[];
   plan?: string;
+  pendingClarification?: PendingClarification;
+  clarificationHistory?: { question: string; answer: string }[];
+  pendingAutoApprove?: boolean;
   userFeedback?: string;
   verifierFeedback?: string;
   feedbackRound?: number;
@@ -173,6 +176,7 @@ export class Store {
     const ids = new Set(current.map(s => s.id));
     return {
       run,
+      pendingClarification: run.state === 'paused' ? ctx.pendingClarification : undefined,
       messages: this.list('chat_messages', id),
       steps: current,
       attempts: attempts.filter(a => ids.has(a.stepId)),

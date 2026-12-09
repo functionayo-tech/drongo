@@ -182,6 +182,31 @@ export interface DecisionOption {
   recommended?: boolean;
 }
 
+export type ClarificationOption = DecisionOption;
+
+export interface ClarificationQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  options: ClarificationOption[];
+  allowCustom?: boolean;
+}
+
+export interface PendingClarification {
+  id: string;
+  runId: string;
+  summary?: string;
+  questions: ClarificationQuestion[];
+  createdAt: string;
+}
+
+export interface ClarificationAnswer {
+  questionId: string;
+  optionId?: string;
+  label?: string;
+  customText?: string;
+}
+
 export interface DecisionPrompt {
   id: string;
   runId: string;

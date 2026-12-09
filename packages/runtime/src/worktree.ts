@@ -160,8 +160,8 @@ export class WorktreeManager {
       git(repo, ['worktree', 'remove', '--force', path]);
     }
   }
-  publish(work: Workspace, sha: string, previous?: string) {
-    const branch = 'drongo/' + safeId(work.id);
+  publish(work: Workspace, sha: string, previous?: string, runId = work.id) {
+    const branch = 'drongo/' + safeId(runId);
     const repo = work.unborn ? this.root : this.path(work.id);
     if (work.unborn) git(repo, ['fetch', '--no-write-fetch-head', '--no-tags', this.path(work.id), sha]);
     this.assertDetached(repo, 'refs/heads/' + branch);

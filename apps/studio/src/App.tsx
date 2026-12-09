@@ -4,6 +4,7 @@ import {
   createGoldenReplayFixture,
   type AgentEvent,
   type BootstrapResponse,
+  type ClarifyRunRequest,
   type CompiledInstructionsManifest,
   type DiscoveredModels,
   type DrongoConfig,
@@ -34,7 +35,7 @@ import {
 } from 'lucide-react';
 import { setCsrfToken, studioApi } from './api';
 import { createTranslator, type Locale } from './i18n';
-import { mergeRunSnapshot } from './runTrace';
+import { ACTIVE_RUN_STATES, mergeRunSnapshot } from './runTrace';
 import { StudioWorkspace } from './components/StudioWorkspace';
 import { TeamRosterView } from './components/TeamRosterView';
 import { InstructionsView } from './components/InstructionsView';
@@ -107,6 +108,7 @@ export default function App() {
 
   const [data, setData] = useState<BootstrapResponse | null>(null);
   const [demoMode, setDemoMode] = useState(false);
+  const replaySnapshot = useRef<RunDetailSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -232,12 +234,14 @@ export default function App() {
     };
   }, []);
 
-  const liveRunId = !demoMode && data?.runs.find(r => r.id === data.activeRun?.run.id)?.id;
+  const liveRunId = !demoMode && data?.activeRun !== replaySnapshot.current && data?.activeRun?.run.id;
   const updateRun = (snap: RunDetailSnapshot) => {
     setData(prev => {
-      if (!prev || prev.activeRun?.run.id !== snap.run.id || prev.activeRun.run.version > snap.run.version) return prev;
-      const merged = mergeRunSnapshot(prev.activeRun, snap);
-      return { ...prev, activeRun: merged, runs: prev.runs.map(r => r.id === merged.run.id ? merged.run : r) };
+      if (!prev) return prev;
+      const activeRun = prev.activeRun?.run.id === snap.run.id
+        ? mergeRunSnapshot(prev.activeRun, snap) : prev.activeRun;
+      const runs = prev.runs.map(r => r.id === snap.run.id && r.version <= snap.run.version ? snap.run : r);
+      return { ...prev, activeRun, runs };
     });
   };
 
@@ -248,6 +252,8 @@ export default function App() {
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     const immediateRefresh = new Set([
       'state.changed',
+      'decision.requested',
+      'decision.resolved',
       'step.started',
       'step.finished',
       'gate.finished',
@@ -525,20 +531,26 @@ export default function App() {
   };
 
   const handleSubmitIntent = async (intent: string) => {
+    if (busy || (data.activeRun && ACTIVE_RUN_STATES.has(data.activeRun.run.state))) return false;
     setBusy(true);
     try {
-      if (demoMode) {
+      if (demoMode || (data.activeRun && !liveRunId)) {
         showToast(t('toastDemoLoaded'));
-        return;
+        return false;
       }
-      const snap = await studioApi.createRun({
-        intent,
-        autoApprove: data.config.features.autoApprovePlan,
-      });
-      const fresh = await studioApi.bootstrap();
-      setData({ ...fresh, activeRun: snap });
+      const autoApprove = data.config.features.autoApprovePlan;
+      if (data.activeRun) {
+        updateRun(await studioApi.continueRun(data.activeRun.run.id, { message: intent, autoApprove }));
+      } else {
+        const snap = await studioApi.createRun({ intent, autoApprove });
+        setData(prev => prev?.projectId === data.projectId
+          ? { ...prev, activeRun: prev.activeRun ?? snap, runs: [snap.run, ...prev.runs.filter(r => r.id !== snap.run.id)] }
+          : prev);
+      }
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -561,25 +573,36 @@ export default function App() {
   const handleApproveRun = async (runId: string) => {
     setBusy(true);
     try {
-      const snap = await studioApi.approveRun(runId);
-      const fresh = await studioApi.bootstrap();
-      setData({ ...fresh, activeRun: snap });
+      updateRun(await studioApi.approveRun(runId));
       showToast(t('toastApproved'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClarifyRun = async (runId: string, body: ClarifyRunRequest) => {
+    setBusy(true);
+    try {
+      updateRun(await studioApi.clarifyRun(runId, body));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   };
 
   const handleCancelRun = async (runId: string) => {
-    setBusy(true);
     try {
-      const snap = await studioApi.cancelRun(runId);
-      const fresh = await studioApi.bootstrap();
-      setData({ ...fresh, activeRun: snap });
-    } finally {
-      setBusy(false);
+      updateRun(await studioApi.cancelRun(runId));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const handleNewSession = () =>
+    setData(prev => prev ? { ...prev, activeRun: undefined, chatMessages: [] } : prev);
 
   const handleDeliverRun = async (
     runId: string,
@@ -599,8 +622,10 @@ export default function App() {
         return;
       }
       const snap = await studioApi.deliverRun(runId, { action, feedback });
+      updateRun(snap);
       const fresh = await studioApi.bootstrap();
-      setData({ ...fresh, activeRun: snap });
+      setData(prev => prev?.projectId === fresh.projectId
+        ? { ...prev, usageSummary: fresh.usageSummary, quotas: fresh.quotas } : prev);
       showToast(
         action === 'merge'
           ? t('toastMerged')
@@ -667,6 +692,7 @@ export default function App() {
 
   const loadGoldenReplay = () => {
     const golden = createGoldenReplayFixture(data.projectRoot);
+    replaySnapshot.current = golden.runSnapshot;
     setData((prev) =>
       prev
         ? {
@@ -810,11 +836,7 @@ export default function App() {
                             className="icon-btn"
                             style={{ width: 20, height: 20 }}
                             title={t('newTask')}
-                            onClick={() =>
-                              setData((prev) =>
-                                prev ? { ...prev, activeRun: undefined, chatMessages: [] } : prev
-                              )
-                            }
+                            onClick={handleNewSession}
                           >
                             <Plus size={12} />
                           </button>
@@ -867,7 +889,9 @@ export default function App() {
                                       ? 'pass'
                                       : r.state === 'failed'
                                         ? 'fail'
-                                        : 'running'
+                                        : r.state === 'cancelled'
+                                          ? ''
+                                          : 'running'
                                   }`}
                                 />
                                 <span className="sidebar-truncate">{r.title}</span>
@@ -1161,6 +1185,8 @@ export default function App() {
             onEditLastPrompt={liveRunId ? handleEditLastPrompt : undefined}
             onApproveRun={handleApproveRun}
             onCancelRun={handleCancelRun}
+            onClarifyRun={handleClarifyRun}
+            onNewSession={handleNewSession}
             onDeliverRun={handleDeliverRun}
             busy={busy}
             t={t}

@@ -310,6 +310,8 @@ test('cancellation before dispatch and during a worker fences late results', asy
   const s = await o.waitForRun(id);
   assert.equal(s.run.state, 'cancelled');
   assert.equal(s.attempts.at(-1)?.outcome, 'cancelled');
+  assert.equal(s.pendingClarification, undefined);
+  assert.equal(o.store.context(id).pendingClarification, undefined);
   assert.equal(s.delivery, undefined);
   assert.equal(existsSync(path), false);
 });
@@ -393,6 +395,179 @@ function workflowFixture(t: TestContext, root: string) {
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
   return { doctor, globalDir: join(root, 'global'), quotaProbe: { codexSessionsDir: join(root, 'sessions'), skipOpenUsage: true } };
 }
+test('a clarification pauses before work and confirmed answers reach both planner and worker', async t => {
+  const root = project(t);
+  const request = { status: 'needs_clarification', summary: 'Choose the output', questions: [
+    { header: 'Format', question: 'Which format?', options: [{ label: 'CSV', description: 'Tabular', recommended: true }], allowCustom: false },
+    { id: 'name', question: 'What filename?', options: [] }
+  ] };
+  const prompts: string[] = [];
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => {
+    prompts.push(i.prompt);
+    if (prompts.length === 1) return { ok: true, text: '~~~json\n' + JSON.stringify(request) + '\n~~~' };
+    return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"Delivered"}' : 'Plan: export the report' };
+  } });
+  const paused = await o.dispatch({ intent: 'Export the report', dryRun: true, autoApprove: true });
+  const id = paused.run.id;
+  assert.equal(paused.run.state, 'paused');
+  assert.deepEqual(paused.steps.map(s => s.kind), ['plan']);
+  const pending = paused.pendingClarification!;
+  assert.equal(pending.runId, id);
+  assert.ok(Date.parse(pending.createdAt));
+  assert.equal(o.store.context(id).ownerPid, undefined);
+  assert.deepEqual(pending.questions[0].options, [{ ...request.questions[0].options[0], id: 'o1' }]);
+  assert.equal(pending.questions[1].allowCustom, true);
+  const event = paused.events.at(-1)!;
+  assert.equal(event.kind, 'decision.requested');
+  assert.equal(event.attemptId, paused.attempts[0].id);
+  assert.deepEqual(event.payload, { clarificationId: pending.id, count: 2, summary: request.summary });
+  const answers = [{ questionId: 'q1', optionId: 'o1', label: 'Untrusted label' }, { questionId: 'name', customText: ' totals.csv ' }];
+  assert.throws(() => o.approveRun(id), /larification/);
+  assert.throws(() => o.answerClarification(id, { clarificationId: 'stale', answers }), /pending/);
+  for (const invalid of [[], [answers[0], answers[0]], [{ questionId: 'q1', optionId: 'bad' }], [{ questionId: 'q1', customText: 'no' }]]) {
+    assert.throws(() => o.answerClarification(id, { clarificationId: pending.id, answers: invalid }));
+  }
+  assert.deepEqual(o.getRun(id), paused);
+  const resumed = o.answerClarification(id, { clarificationId: pending.id, answers });
+  assert.equal(resumed.run.state, 'planning');
+  assert.equal(resumed.pendingClarification, undefined);
+  assert.deepEqual(resumed.events.slice(-2).map(e => e.kind), ['decision.resolved', 'state.changed']);
+  assert.throws(() => o.answerClarification(id, { clarificationId: pending.id, answers }));
+  const done = await o.waitForRun(id);
+  assert.equal(done.run.state, 'succeeded', done.run.error);
+  assert.ok(done.delivery?.gatePassed);
+  assert.deepEqual(o.store.context(id).clarificationHistory, [
+    { question: 'Which format?', answer: 'CSV' }, { question: 'What filename?', answer: 'totals.csv' }
+  ]);
+  for (const text of [done.messages[1].content, prompts[1], prompts[2]]) {
+    assert.match(text, /Which format\?.*CSV/);
+    assert.match(text, /What filename\?.*totals\.csv/);
+    assert.doesNotMatch(text, /Untrusted label/);
+  }
+  assert.doesNotMatch(prompts[1], /needs_clarification/);
+});
+
+for (const repo of ['plain', 'git']) {
+  test('follow-ups preserve conversation, archived steps and candidate ancestry in a ' + repo + ' project', async t => {
+    const root = project(t);
+    if (repo === 'git') {
+      git(root, ['init', '-q']);
+      git(root, ['commit', '--allow-empty', '-qm', 'base']);
+    }
+    const prompts: string[] = [];
+    await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => {
+      prompts.push(i.prompt);
+      if (i.role === 'worker') writeFileSync(join(i.cwd, i.run.intent + '.txt'), 'done');
+      if (i.role === 'commander' && i.run.intent === 'First') return { ok: true, text: '{"status":"needs_clarification","questions":[{"question":"Audience?","options":[]}]}' };
+      return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"Delivered"}' : 'Plan: ' + i.run.intent };
+    } });
+    const first = await o.dispatch({ intent: 'First', autoApprove: true, dryRun: true });
+    const id = first.run.id;
+    const original = o.store.context(id).work;
+    assert.ok(first.pendingClarification);
+    const stopped = o.cancelRun(id);
+    assert.equal(stopped.run.state, 'cancelled');
+    assert.equal(stopped.pendingClarification, undefined);
+    assert.equal(o.store.context(id).pendingClarification, undefined);
+    assert.equal(existsSync(original.path), false);
+    assert.throws(() => o.continueRun(id, { message: '   ' }));
+    const retry = o.continueRun(id, { message: ' Second ', autoApprove: true });
+    assert.equal(retry.run.id, id);
+    assert.equal(retry.run.intent, 'Second');
+    assert.equal(retry.run.mandate.criteria[0].description, 'Second');
+    assert.deepEqual(retry.history.steps, stopped.steps);
+    assert.deepEqual(retry.messages.slice(0, -1), stopped.messages);
+    assert.deepEqual(retry.steps, []);
+    assert.equal(o.store.context(id).work.id, id + '-turn-' + retry.run.leaseEpoch);
+    assert.throws(() => o.continueRun(id, { message: 'Concurrent' }), /active/);
+    const second = await o.waitForRun(id);
+    assert.equal(second.run.state, 'succeeded', second.run.error);
+    assert.match(prompts[1], /user: First/);
+    assert.match(prompts[2], /user: First/);
+    const work = o.store.context(id).work;
+    if (repo === 'git') o.trees.cleanup(work);
+    else writeFileSync(join(work.path, 'abandoned.txt'), 'discard');
+    const third = o.continueRun(id, { message: 'Third', autoApprove: true });
+    assert.deepEqual(third.messages.slice(0, -1), second.messages);
+    assert.deepEqual(third.history.steps, [...stopped.steps, ...second.steps]);
+    assert.equal(third.delivery, undefined);
+    assert.equal(o.store.get('tickets', third.run.ticketId).status, 'active');
+    const done = await o.waitForRun(id);
+    assert.equal(done.run.state, 'succeeded', done.run.error);
+    for (const text of prompts.slice(4, 6)) {
+      assert.match(text, /user: First/);
+      assert.match(text, /commander: Plan: Second/);
+      assert.match(text, /commander: Delivered/);
+    }
+    assert.equal(done.delivery!.resultBranch, second.delivery!.resultBranch);
+    assert.equal(done.delivery!.baseSha, second.delivery!.candidateSha);
+    const workspace = o.store.context(id).work.path;
+    assert.equal(git(workspace, ['rev-parse', 'HEAD^']).trim(), second.delivery!.candidateSha);
+    assert.deepEqual(done.delivery!.filesChanged.map(f => f.path), ['Third.txt']);
+    assert.equal(readFileSync(join(workspace, 'Second.txt'), 'utf8'), 'done');
+    assert.equal(existsSync(join(workspace, 'abandoned.txt')), false);
+  });
+}
+test('cancellation at each planning, approval, verification and integration boundary prevents delivery', async t => {
+  const root = project(t);
+  await using o = await DrongoOrchestrator.open(root, workflowFixture(t, root));
+  for (const state of ['planning', 'awaiting_approval', 'verifying', 'integrating']) {
+    const { run } = o.createRun({ intent: state, dryRun: true, autoApprove: state !== 'awaiting_approval' });
+    const unsubscribe = o.subscribe(run.id, e => {
+      if (e.kind === 'state.changed' && e.payload.state === state) o.cancelRun(run.id);
+    });
+    try {
+      const stopped = await o.waitForRun(run.id);
+      assert.equal(stopped.run.state, 'cancelled', state);
+      assert.equal(stopped.delivery, undefined);
+      assert.equal(stopped.events.some(e => e.kind === 'delivery.ready'), false);
+      assert.equal(stopped.run.pendingCancellation, undefined);
+    } finally { unsubscribe(); }
+  }
+});
+
+test('an immediate follow-up isolates a draining worker and preserves published plain-project refs', async t => {
+  const root = project(t);
+  const options = workflowFixture(t, root);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await using worker = await DrongoOrchestrator.open(root, { ...options, executor: async i => {
+    if (i.role === 'worker') {
+      if (i.run.intent === 'Stop this') {
+        started.resolve();
+        await release.promise;
+        writeFileSync(join(i.cwd, 'obsolete.txt'), 'late result');
+      } else writeFileSync(join(i.cwd, 'first.txt'), 'published');
+    }
+    return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"OK"}' : 'done' };
+  } });
+  await using client = await DrongoOrchestrator.open(root, options);
+  const first = await worker.dispatch({ intent: 'First', autoApprove: true, dryRun: true });
+  const id = first.run.id;
+  worker.deliverRun(id, { action: 'merge' });
+  worker.continueRun(id, { message: 'Stop this', autoApprove: true });
+  await started.promise;
+  const oldPath = worker.store.context(id).work.path;
+  const integrated = git(oldPath, ['rev-parse', 'drongo/integration']).trim();
+  try {
+    assert.equal(client.cancelRun(id).run.state, 'cancelled');
+    const next = client.continueRun(id, { message: 'Finish', autoApprove: true });
+    assert.equal(next.run.state, 'planning');
+    assert.notEqual(client.store.context(id).work.path, oldPath);
+  } finally { release.resolve(); }
+  await worker.waitForRun(id);
+  const done = await client.waitForRun(id);
+  assert.equal(done.run.state, 'succeeded', done.run.error);
+  assert.equal(done.history.attempts.at(-1)?.outcome, 'cancelled');
+  const path = client.store.context(id).work.path;
+  assert.equal(done.delivery?.resultBranch, first.delivery?.resultBranch);
+  assert.equal(git(path, ['rev-parse', 'HEAD^']).trim(), first.delivery?.candidateSha);
+  assert.equal(git(path, ['rev-parse', 'drongo/integration']).trim(), integrated);
+  assert.equal(readFileSync(join(path, 'first.txt'), 'utf8'), 'published');
+  assert.equal(existsSync(join(path, 'obsolete.txt')), false);
+  assert.equal(existsSync(oldPath), false);
+});
+
 test('resending a delivered initial prompt scopes the plan, gates and verdict to the new round', async t => {
   const root = project(t);
   await using o = await DrongoOrchestrator.open(root, {

@@ -1,9 +1,9 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
-import type { BootstrapResponse, DiscoveredModels } from '@drongo/protocol';
+import { createGoldenReplayFixture, type BootstrapResponse, type DiscoveredModels, type RunDetailSnapshot, type RunState } from '@drongo/protocol';
 import App from './App';
 import { buildRunTrace, mergeRunSnapshot } from './runTrace';
 
@@ -107,7 +107,7 @@ function createModelsFixture(): DiscoveredModels {
   };
 }
 
-function installDomGlobals() {
+async function installDomGlobals() {
   const win = new Window({ url: 'http://127.0.0.1:4318/' });
   const keys = [
     'window',
@@ -145,16 +145,26 @@ function installDomGlobals() {
     setGlobal(key, (win as unknown as Record<string, unknown>)[key]);
   }
   setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let eventSource: { onmessage: ((ev: MessageEvent) => void) | null } | undefined;
   setGlobal(
     'EventSource',
     class MockEventSource {
       onmessage: ((ev: MessageEvent) => void) | null = null;
-      close() {}
+      constructor() { eventSource = this; }
+      close() { if (eventSource === this) eventSource = undefined; }
     }
   );
 
   return {
     win,
+    emitRunEvent(event: { runId: string; seq: number; kind: string }) {
+      assert.ok(eventSource?.onmessage);
+      eventSource.onmessage(new MessageEvent('message', { data: JSON.stringify({
+        v: 1, source: 'host_observed', observedAt: new Date().toISOString(), payload: {}, ...event,
+      }) }));
+    },
+    // React detects native input event support when the DOM client is first loaded.
+    createRoot: (await import('react-dom/client')).createRoot,
     cleanup() {
       for (const [key, desc] of previous.entries()) {
         if (desc) {
@@ -175,7 +185,7 @@ async function flush() {
 }
 
 test('App transitions from pending bootstrap to rendered workspace without React hook errors and loads Team models', async (t) => {
-  const dom = installDomGlobals();
+  const dom = await installDomGlobals();
   const originalFetch = globalThis.fetch;
   const originalConsoleError = console.error;
   const uncaughtErrors: unknown[] = [];
@@ -238,7 +248,7 @@ test('App transitions from pending bootstrap to rendered workspace without React
 
   // 1. Mount App ONCE while /api/bootstrap is still pending.
   await act(async () => {
-    root = createRoot(container, {
+    root = dom.createRoot(container, {
       onUncaughtError(error) {
         uncaughtErrors.push(error);
       },
@@ -314,7 +324,7 @@ test('App transitions from pending bootstrap to rendered workspace without React
 });
 
 test('App enters demo mode when bootstrap fails and skips /api/models on Team drawer', async (t) => {
-  const dom = installDomGlobals();
+  const dom = await installDomGlobals();
   const originalFetch = globalThis.fetch;
   const uncaughtErrors: unknown[] = [];
   const modelRequests: string[] = [];
@@ -345,7 +355,7 @@ test('App enters demo mode when bootstrap fails and skips /api/models on Team dr
   });
 
   await act(async () => {
-    root = createRoot(container, {
+    root = dom.createRoot(container, {
       onUncaughtError(error) {
         uncaughtErrors.push(error);
       },
@@ -371,7 +381,7 @@ test('App enters demo mode when bootstrap fails and skips /api/models on Team dr
 });
 
 test('App displays live thinking, tool calls, and errors inside the main chat thread', async (t) => {
-  const dom = installDomGlobals();
+  const dom = await installDomGlobals();
   const originalFetch = globalThis.fetch;
   const uncaughtErrors: unknown[] = [];
 
@@ -474,7 +484,7 @@ test('App displays live thinking, tool calls, and errors inside the main chat th
   });
 
   await act(async () => {
-    root = createRoot(container, {
+    root = dom.createRoot(container, {
       onUncaughtError(error) { uncaughtErrors.push(error); },
       onCaughtError(error) { uncaughtErrors.push(error); },
     });
@@ -577,7 +587,7 @@ test('buildRunTrace preserves thinking whitespace, deduplicates tools, isolates 
 });
 
 test('App synchronizes WorkflowGraph and LiveProcessCard bidirectionally and orders process before final reply', async (t) => {
-  const dom = installDomGlobals();
+  const dom = await installDomGlobals();
   const originalFetch = globalThis.fetch;
   const uncaughtErrors: unknown[] = [];
 
@@ -655,7 +665,7 @@ test('App synchronizes WorkflowGraph and LiveProcessCard bidirectionally and ord
   });
 
   await act(async () => {
-    root = createRoot(container, {
+    root = dom.createRoot(container, {
       onUncaughtError(error) { uncaughtErrors.push(error); },
       onCaughtError(error) { uncaughtErrors.push(error); },
     });
@@ -693,4 +703,183 @@ test('App synchronizes WorkflowGraph and LiveProcessCard bidirectionally and ord
   await flush();
   const gate2StepRow = container.querySelector('[data-step-id="s-gate-2"]');
   assert.ok(gate2StepRow?.className.includes('is-selected'), 'Clicking Round 2 Flow node must highlight s-gate-2');
+});
+
+function sessionSnapshot(state: RunState, id = 'session-1', prompt = 'Prepare the release'): RunDetailSnapshot {
+  const run = { ...createGoldenReplayFixture().runSnapshot.run, id, state, version: 1, title: prompt, intent: prompt };
+  return {
+    run, messages: [{ id: 'initial', runId: id, role: 'user', content: prompt, createdAt: run.createdAt }],
+    steps: [], attempts: [], verdicts: [], events: [], usageRecords: [],
+    history: { steps: [], attempts: [], verdicts: [] },
+  };
+}
+
+async function mountSession(t: TestContext, initial: RunDetailSnapshot,
+  reply: (path: string) => RunDetailSnapshot | Promise<RunDetailSnapshot>) {
+  const dom = await installDomGlobals();
+  const bootstrap = { ...createBootstrapFixture(), runs: [initial.run], activeRun: initial };
+  const requests: { path: string; method: string; body?: unknown }[] = [];
+  t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
+    if (path === '/api/bootstrap') return Response.json(bootstrap);
+    requests.push({ path, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return Response.json(await reply(path));
+  });
+  const root = dom.createRoot(document.body.appendChild(document.createElement('div')));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    dom.cleanup();
+  });
+  await act(async () => root.render(<App />));
+  return { requests, emitRunEvent: dom.emitRunEvent };
+}
+
+function button(label: string, scope: ParentNode = document.body) {
+  const found = [...scope.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  assert.ok(found, `Missing button: ${label}`);
+  return found;
+}
+
+async function typeInto(selector: string, value: string) {
+  const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
+  assert.ok(input);
+  await act(async () => {
+    // Set the native value like a user edit, bypassing React's instance value tracker.
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+test('paused clarification collects both answers, resumes planning and orders the trace after the answer', async t => {
+  const paused = sessionSnapshot('paused');
+  const runId = paused.run.id;
+  const createdAt = paused.run.createdAt;
+  paused.pendingClarification = {
+    id: 'decision-1', runId, createdAt, summary: 'Confirm the release details.',
+    questions: [
+      { id: 'q1', header: 'Channel', question: 'Which release channel?', allowCustom: false,
+        options: [{ id: 'stable', label: 'Stable', description: 'General availability', recommended: true }] },
+      { id: 'q2', header: 'Notes', question: 'What should the notes cover?', options: [] },
+    ],
+  };
+  const planning = {
+    ...paused, run: { ...paused.run, state: 'planning' as const, version: paused.run.version + 1 },
+    pendingClarification: undefined, messages: [...paused.messages,
+      { id: 'answers', runId, role: 'user' as const, content: 'Stable, include migration', createdAt },
+      { id: 'reply', runId, role: 'commander' as const, content: 'Preparing the release plan', createdAt }],
+  };
+  const { requests } = await mountSession(t, paused, () => planning);
+  const card = document.querySelector<HTMLElement>('.clarification-card')!;
+  assert.match(card.textContent!, /1 \/ 2/);
+  assert.match(card.textContent!, /Which release channel\?/);
+  assert.match(card.textContent!, /Recommended/);
+  assert.doesNotMatch(document.body.textContent!, /Dispatching agent|What should the notes cover/);
+  assert.equal(card.querySelector('.clarification-custom'), null);
+  assert.equal(button('Next').disabled, true);
+  await act(async () => card.querySelector<HTMLInputElement>('input[type=radio]')!.click());
+  await act(async () => button('Next').click());
+  assert.match(card.textContent!, /2 \/ 2/);
+  assert.match(card.textContent!, /What should the notes cover\?/);
+  assert.equal(button('Confirm & continue').disabled, true);
+  await typeInto('.clarification-custom', ' Include migration ');
+  await act(async () => button('Back').click());
+  const radio = card.querySelector<HTMLInputElement>('input[type=radio]')!;
+  assert.ok(radio.checked);
+  await act(async () => { radio.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+  const custom = card.querySelector<HTMLInputElement>('.clarification-custom')!;
+  assert.equal(custom.value, ' Include migration ');
+  await act(async () => {
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
+    Object.defineProperty(enter, 'isComposing', { value: true });
+    custom.dispatchEvent(enter);
+  });
+  assert.deepEqual(requests, []);
+  await act(async () => button('Confirm & continue').click());
+  assert.deepEqual(requests, [{ path: `/api/runs/${runId}/clarify`, method: 'POST', body: {
+    clarificationId: 'decision-1', answers: [{ questionId: 'q1', optionId: 'stable' }, { questionId: 'q2', customText: 'Include migration' }],
+  } }]);
+  assert.equal(document.querySelector('.clarification-card'), null);
+  assert.ok(document.querySelector('.process-card.is-running'));
+  const trace = document.querySelector('.process-card')!;
+  assert.match(trace.previousElementSibling!.textContent!, /Stable, include migration/);
+  assert.match(trace.nextElementSibling!.textContent!, /Preparing the release plan/);
+});
+
+for (const location of ['.composer-bar', '.process-header-bar']) {
+  test(`Stop in ${location} cancels the executing run and reopens the composer`, async t => {
+    const executing = sessionSnapshot('executing');
+    let finishCancel!: (value: RunDetailSnapshot) => void;
+    const { requests } = await mountSession(t, executing, () => new Promise(resolve => { finishCancel = resolve; }));
+    const composer = document.querySelector<HTMLTextAreaElement>('.composer-box textarea')!;
+    assert.match(composer.placeholder, /click Stop/);
+    assert.ok(button('Send').disabled);
+    assert.ok(button('Stop', document.querySelector('.composer-bar')!));
+    assert.ok(button('Stop', document.querySelector('.process-header-bar')!));
+    await act(async () => button('Stop', document.querySelector(location)!).click());
+    assert.deepEqual(requests, [{ path: '/api/runs/session-1/cancel', method: 'POST', body: undefined }]);
+    assert.equal(document.querySelector('.process-header')!.getAttribute('aria-expanded'), 'true');
+    await act(async () => finishCancel({
+      ...executing, run: { ...executing.run, state: 'cancelled', version: executing.run.version + 1 },
+    }));
+    assert.match(document.querySelector('.stopped-hint')!.textContent!, /Stopped — you can continue/);
+    assert.equal(document.querySelector('.stop-button, .prompt-failure, .process-card.is-running'), null);
+    assert.equal(composer.readOnly, false);
+    assert.match(composer.placeholder, /follow-up in this session/);
+  });
+}
+
+test('decision events refresh immediately and Stop wins over a pending skip response', async t => {
+  const initial = sessionSnapshot('planning');
+  const runId = initial.run.id;
+  const path = `/api/runs/${runId}`;
+  let snapshot: RunDetailSnapshot = {
+    ...initial, run: { ...initial.run, state: 'paused', version: 10 },
+    pendingClarification: { id: 'd1', runId, createdAt: initial.run.createdAt,
+      questions: [{ id: 'q1', question: 'Which format?', options: [] }] },
+  };
+  const resumed: RunDetailSnapshot = {
+    ...initial, run: { ...initial.run, state: 'planning', version: 11 },
+  };
+  let finishSkip!: (value: RunDetailSnapshot) => void;
+  const pendingSkip = new Promise<RunDetailSnapshot>(resolve => { finishSkip = resolve; });
+  const { requests, emitRunEvent } = await mountSession(t, initial, url => {
+    if (url === path) return snapshot;
+    if (url === path + '/clarify') return pendingSkip;
+    assert.equal(url, path + '/cancel');
+    return { ...initial, run: { ...initial.run, state: 'cancelled', version: 12 } };
+  });
+  await act(async () => emitRunEvent({ runId, seq: 1, kind: 'decision.requested' }));
+  await act(async () => button('Skip & proceed').click());
+  assert.deepEqual(requests[1], { path: path + '/clarify', method: 'POST',
+    body: { clarificationId: 'd1', answers: [], skip: true } });
+  snapshot = resumed;
+  await act(async () => emitRunEvent({ runId, seq: 2, kind: 'decision.resolved' }));
+  assert.equal(document.querySelector('.clarification-card'), null);
+  await act(async () => button('Stop', document.querySelector('.composer-bar')!).click());
+  assert.ok(document.querySelector('.stopped-hint'));
+  await act(async () => finishSkip(resumed));
+  assert.ok(document.querySelector('.stopped-hint'));
+  assert.deepEqual(requests.map(r => r.path), [path, path + '/clarify', path, path + '/cancel']);
+});
+
+test('follow-up uses the same run until New session explicitly starts a fresh conversation', async t => {
+  const succeeded = sessionSnapshot('succeeded');
+  const continued = sessionSnapshot('planning', succeeded.run.id, 'Add release notes');
+  continued.messages = [...succeeded.messages, { ...continued.messages[0], id: 'follow-up' }];
+  const fresh = sessionSnapshot('planning', 'session-2', 'Build a new project');
+  const { requests } = await mountSession(t, succeeded, path => path === '/api/runs' ? fresh : continued);
+  await typeInto('.composer-box textarea', 'Add release notes');
+  await act(async () => button('Send').click());
+  assert.deepEqual(requests, [{ path: '/api/runs/session-1/messages', method: 'POST',
+    body: { message: 'Add release notes', autoApprove: false } }]);
+  assert.deepEqual([...document.querySelectorAll('.msg-user-pill')].map(el => el.textContent),
+    ['Prepare the release', 'Add release notes']);
+  await act(async () => button('New session').click());
+  assert.ok(document.querySelector('.empty-hero'));
+  assert.equal(document.querySelector('.msg-user-pill, .process-card'), null);
+  await typeInto('.composer-box textarea', 'Build a new project');
+  await act(async () => button('Run').click());
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], { path: '/api/runs', method: 'POST', body: { intent: 'Build a new project', autoApprove: false } });
+  assert.equal(document.querySelector('.msg-user-pill')!.textContent, 'Build a new project');
+  assert.equal(document.querySelectorAll('.task-row').length, 2);
 });

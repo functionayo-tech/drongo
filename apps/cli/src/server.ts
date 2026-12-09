@@ -199,6 +199,10 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
             value = o.approveRun(id);
           } else if (method === 'POST' && action === 'cancel') {
             value = o.cancelRun(id);
+          } else if (method === 'POST' && action === 'clarify') {
+            value = o.answerClarification(id, await json(req));
+          } else if (method === 'POST' && action === 'messages') {
+            value = o.continueRun(id, await json(req));
           } else if (method === 'POST' && action === 'edit-prompt') {
             const body = (await json(req)) as EditPromptRequest;
             value = await o.editLastPrompt(id, body.prompt, body.autoApprove);

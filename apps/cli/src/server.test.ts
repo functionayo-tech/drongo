@@ -231,6 +231,50 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   assert.equal(removed.projectId, boot.projectId);
 });
 
+test('clarification and follow-up POSTs require CSRF and resume the same run', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'drongo-api-turns-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let plans = 0;
+  await using o = await DrongoOrchestrator.open(root, {
+    globalDir: join(root, 'config'), quotaProbe: { skipOpenUsage: true, codexSessionsDir: join(root, 'sessions') },
+    doctor: { platform: 'test', nodeVersion: process.version, sqliteReady: true, checkedAt: 'now', tools: [], warnings: [] },
+    executor: async i => {
+      if (i.role === 'commander' && ++plans === 1) return { ok: true, text: '{"status":"needs_clarification","questions":[{"question":"Which color?","options":[]}]}' };
+      return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"OK"}' : 'Plan: implement' };
+    }
+  });
+  const server = await startServer(o, 0);
+  try {
+    const boot = await (await fetch(server.url + '/api/bootstrap')).json() as BootstrapResponse;
+    const post = (path: string, body: object, csrf = true) => fetch(server.url + path, { method: 'POST',
+      headers: csrf ? { 'x-drongo-csrf': boot.csrfToken } : {}, body: JSON.stringify(body) });
+    const created = await (await post('/api/runs', { intent: 'Choose a theme', dryRun: true })).json() as RunDetailSnapshot;
+    const id = created.run.id;
+    const base = '/api/runs/' + id;
+    await o.waitForRun(id);
+    const paused = await (await fetch(server.url + base)).json() as RunDetailSnapshot;
+    const answer = { clarificationId: paused.pendingClarification!.id, skip: true, autoApprove: true };
+    assert.equal((await post(base + '/clarify', answer, false)).status, 403);
+    assert.equal((await post(base + '/clarify', { clarificationId: answer.clarificationId })).status, 400);
+    const resumed = await post(base + '/clarify', answer);
+    assert.equal(resumed.status, 200);
+    const plan = await resumed.json() as RunDetailSnapshot;
+    assert.equal(plan.run.state, 'planning');
+    assert.match(plan.messages.at(-1)!.content, /skip/i);
+    const done = await o.waitForRun(id);
+    assert.equal(done.run.state, 'succeeded', done.run.error);
+    const followup = { message: 'Add a dark theme', autoApprove: true };
+    assert.equal((await post(base + '/messages', followup, false)).status, 403);
+    const next = await post(base + '/messages', followup);
+    assert.equal(next.status, 200);
+    const snapshot = await next.json() as RunDetailSnapshot;
+    assert.equal(snapshot.run.id, id);
+    assert.deepEqual(snapshot.messages.slice(0, -1), done.messages);
+    assert.equal(snapshot.messages.at(-1)?.content, followup.message);
+    assert.equal((await o.waitForRun(id)).run.state, 'succeeded');
+  } finally { await server.close(); }
+});
+
 test('cold bootstrap reads unloaded project counts without opening an orchestrator or creating database files', async t => {
   const requestServer = fetch;
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));

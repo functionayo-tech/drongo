@@ -14,7 +14,9 @@ import type { QuotaWindow, UsageRecord, UsageSummary } from './telemetry.js';
 import type {
   Attempt,
   BossChatMessage,
+  ClarificationAnswer,
   DeliverySummary,
+  PendingClarification,
   Run,
   Step,
   Verdict,
@@ -34,6 +36,7 @@ export interface RunDetailSnapshot extends RunExecutionRecords {
   events: AgentEvent[];
   usageRecords: UsageRecord[];
   delivery?: DeliverySummary;
+  pendingClarification?: PendingClarification;
 }
 
 export interface ProjectSummary {
@@ -89,6 +92,18 @@ export interface CreateRunRequest {
 
 export interface EditPromptRequest {
   prompt: string;
+  autoApprove?: boolean;
+}
+
+export interface ClarifyRunRequest {
+  clarificationId: string;
+  answers: ClarificationAnswer[];
+  skip?: boolean;
+  autoApprove?: boolean;
+}
+
+export interface ContinueRunRequest {
+  message: string;
   autoApprove?: boolean;
 }
 

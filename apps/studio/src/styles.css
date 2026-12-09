@@ -674,11 +674,73 @@ select {
 
 .composer-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding-top: 6px;
 }
+
+.composer-actions, .clarification-actions, .clarification-heading, .process-header-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.composer-actions { flex-wrap: wrap; margin-left: auto; }
+.btn.stop-button {
+  color: var(--rose);
+  border-color: var(--rose-border);
+  background: var(--rose-bg);
+}
+.btn.stop-button:hover { border-color: var(--rose); }
+.process-header-bar .process-header { flex: 1; min-width: 0; }
+.process-header-bar .stop-button { margin-right: 10px; }
+.stopped-hint {
+  display: flex;
+  max-width: 720px;
+  margin: 0 auto 8px;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.clarification-card {
+  max-width: 720px;
+  max-height: 48vh;
+  overflow: auto;
+  margin: 0 auto 8px;
+  padding: 14px 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  font-size: 13px;
+}
+.clarification-heading svg { color: var(--ink-secondary); }
+.clarification-heading .badge { margin-left: auto; }
+.clarification-summary { margin: 6px 0 0; color: var(--ink-secondary); }
+.clarification-question { display: grid; gap: 6px; margin: 12px 0; }
+.clarification-question > .badge { justify-self: start; }
+.clarification-question h3 { margin: 0 0 3px; font-size: 15px; }
+.clarification-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.clarification-option:hover { background: var(--bg-hover); }
+.clarification-option:has(input:checked) { background: var(--bg-active); border-color: var(--border-focus); }
+.clarification-option input { accent-color: var(--ink-primary); }
+.clarification-option small { display: block; margin-top: 2px; color: var(--ink-secondary); }
+.clarification-option .badge { margin-left: auto; }
+.clarification-custom { width: 100%; margin-top: 2px; min-width: 0; }
+.clarification-actions { flex-wrap: wrap; }
+.clarification-steps { display: flex; gap: 4px; margin: 10px 0; }
+.clarification-steps span { width: 6px; height: 6px; border-radius: 4px; background: var(--border-strong); }
+.clarification-steps .current { width: 15px; background: var(--ink-secondary); }
 
 /* Right Auxiliary Inspector Pane */
 .aux-pane {

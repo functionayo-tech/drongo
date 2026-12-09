@@ -12,6 +12,7 @@ import {
   PauseCircle,
   RotateCcw,
   ShieldCheck,
+  Square,
   Terminal,
   Workflow,
   Wrench,
@@ -31,6 +32,7 @@ interface LiveProcessCardProps {
   model: RunTraceViewModel;
   selectedStepId?: string;
   selectionNonce?: number;
+  onStop?: () => void;
   onSelectStep: (stepId: string, opts?: { openInspector?: boolean; fromGraph?: boolean }) => void;
   t: (key: MessageKey, vars?: Record<string, string | number>) => string;
 }
@@ -232,10 +234,13 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
   model,
   selectedStepId,
   selectionNonce = 0,
+  onStop,
   onSelectStep,
   t,
 }) => {
-  const { isRunning, hasIssues, traces, looseGates, looseErrors, totalTools, headline } = model;
+  const { isRunning, traces, looseGates, looseErrors, totalTools, headline } = model;
+  const stopped = runState === 'cancelled';
+  const hasIssues = !stopped && model.hasIssues;
 
   const shouldDefaultOpen = isRunning || hasIssues || runState === 'awaiting_approval';
   const [manualCardOpen, setManualCardOpen] = useState<boolean | null>(null);
@@ -276,7 +281,9 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
       ? t('processWithIssues')
       : t('processCompleted');
 
-  if (headline.stage) {
+  if (stopped) {
+    headerText = t('processStopped');
+  } else if (headline.stage) {
     const stName = stageLabel(headline.stage, t);
     if (headline.failedGates && headline.totalGates) {
       headerText = `${stName} · ${t('gateSummaryFailed', {
@@ -299,27 +306,37 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
       className={`process-card ${isRunning ? 'is-running' : hasIssues ? 'has-issue' : ''}`}
       data-testid="live-process-card"
     >
-      <button
-        type="button"
-        className="process-header"
-        onClick={() => setManualCardOpen(!cardExpanded)}
-        aria-expanded={cardExpanded}
-      >
-        <div className="process-header-left">
-          {isRunning ? (
-            <Loader2 size={14} className="spin" color="var(--indigo)" style={{ flexShrink: 0 }} />
-          ) : hasIssues ? (
-            <AlertCircle size={14} color="var(--rose)" style={{ flexShrink: 0 }} />
-          ) : (
-            <CheckCircle2 size={14} color="var(--emerald)" style={{ flexShrink: 0 }} />
-          )}
-          <span className="process-title">{headerText}</span>
-          <span className="mono process-meta">
-            {t('processSummary', { steps: traces.length, tools: totalTools })}
+      <div className="process-header-bar">
+        <button
+          type="button"
+          className="process-header"
+          onClick={() => setManualCardOpen(!cardExpanded)}
+          aria-expanded={cardExpanded}
+        >
+          <span className="process-header-left">
+            {isRunning ? (
+              <Loader2 size={14} className="spin" color="var(--indigo)" style={{ flexShrink: 0 }} />
+            ) : stopped ? (
+              <Square size={13} color="var(--ink-muted)" />
+            ) : hasIssues ? (
+              <AlertCircle size={14} color="var(--rose)" style={{ flexShrink: 0 }} />
+            ) : (
+              <CheckCircle2 size={14} color="var(--emerald)" style={{ flexShrink: 0 }} />
+            )}
+            <span className="process-title">{headerText}</span>
+            <span className="mono process-meta">
+              {t('processSummary', { steps: traces.length, tools: totalTools })}
+            </span>
           </span>
-        </div>
-        {cardExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-      </button>
+          {cardExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        </button>
+        {isRunning && onStop && (
+          <button className="btn btn-xs stop-button" type="button" onClick={e => {
+            e.stopPropagation();
+            onStop();
+          }}><Square size={11} />{t('stopRun')}</button>
+        )}
+      </div>
 
       {cardExpanded && (
         <div className="process-body">

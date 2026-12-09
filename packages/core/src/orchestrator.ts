@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, matchesGlob } from 'node:path';
 import { countRuns, isActiveRun } from '@drongo/protocol';
-import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, CreateRunRequest, DeliverRunRequest, DiscoveredModels, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
+import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, ClarificationQuestion, ClarifyRunRequest, ContinueRunRequest, CreateRunRequest, DeliverRunRequest, DiscoveredModels, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
 import { adapters, collectLiveQuotas, discoverModels as probeModels, runDoctor, unquote, verifyAgentProfile } from '@drongo/adapters';
 import type { AttemptInput, AttemptResult, QuotaProbeOptions } from '@drongo/adapters';
 import { checkedPath, GateRunner, git, WorktreeManager } from '@drongo/runtime';
@@ -29,6 +29,37 @@ export interface OrchestratorOptions {
 }
 const now = () => new Date().toISOString();
 const inFlight: Run['state'][] = ['queued', 'planning', 'executing', 'verifying', 'integrating'];
+function parseClarification(text: string): { summary?: string; questions: ClarificationQuestion[] } | undefined {
+  const fenced = text.match(/(?:`{3}|~~~)(?:json)?\s*\n([\s\S]*?)\n(?:`{3}|~~~)/i);
+  let body;
+  const candidates = [fenced?.[1], unquote(text)];
+  const start = text.indexOf('{'), end = text.lastIndexOf('}');
+  if (start !== -1 && end > start) candidates.push(text.slice(start, end + 1));
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try { body = JSON.parse(raw); break; } catch { /* try next */ }
+  }
+  if (body?.status !== 'needs_clarification' || !Array.isArray(body.questions)) return;
+  const clean = (value: unknown) => typeof value === 'string' ? value.trim() || undefined : undefined;
+  const questions: ClarificationQuestion[] = [];
+  for (const [i, q] of body.questions.entries()) {
+    const question = clean(q?.question);
+    if (!question || (q.options !== undefined && !Array.isArray(q.options))) continue;
+    const id = clean(q.id) ?? 'q' + (i + 1);
+    if (questions.some(previous => previous.id === id)) continue;
+    const options: ClarificationQuestion['options'] = [];
+    for (const [j, option] of (q.options ?? []).entries()) {
+      const label = clean(option?.label);
+      const optionId = clean(option?.id) ?? 'o' + (j + 1);
+      if (label && !options.some(previous => previous.id === optionId)) {
+        options.push({ id: optionId, label, description: clean(option.description), recommended: option.recommended === true });
+      }
+    }
+    const allowCustom = q.allowCustom !== false;
+    if (options.length || allowCustom) questions.push({ id, question, header: clean(q.header), options, allowCustom });
+  }
+  if (questions.length) return { summary: clean(body.summary), questions };
+}
 const simulated: AgentProfile = {
   id: 'dry-run', name: 'Dry run', adapter: 'codex', model: 'simulated',
   enabled: true, roles, specialties: [], costTier: 'free-local'
@@ -296,49 +327,54 @@ export class DrongoOrchestrator {
       deliverySummary: this.store.context(id).delivery
     });
   }
-  private state(id: string, state: Run['state'], changes: Partial<Run> = {}, expected?: Run['state'][]) {
+  // Called inside the transaction that updates the run context.
+  private transition(current: Run, state: Run['state'], changes: Partial<Run> = {}) {
     const status: Ticket['status'] = state === 'succeeded' ? 'delivered' : state === 'cancelled' || state === 'failed' ? state : ['awaiting_approval', 'paused'].includes(state) ? 'waiting' : 'active';
+    const run = { ...current, ...changes, state, updatedAt: now(), version: current.version + 1 };
+    this.store.put('runs', run);
+    const ticket = this.store.get('tickets', run.ticketId);
+    this.store.put('tickets', { ...ticket, status, intent: run.intent, version: ticket.version + 1, updatedAt: run.updatedAt });
+    return run;
+  }
+  private state(id: string, state: Run['state'], changes: Partial<Run> = {}, opts: {
+    from?: Run['state'][]; session?: RunContext; update?: (ctx: RunContext) => void
+  } = {}) {
     const run = this.store.transaction(() => {
       const current = this.store.get('runs', id);
       if (current.state === 'cancelled' && state !== 'cancelled') throw new Error('Run cancelled');
-      if (expected && !expected.includes(current.state)) throw new Error('Run changed before the request was applied');
-      const run = {
-        ...current,
-        ...changes,
-        state,
-        updatedAt: now(),
-        version: current.version + 1
-      };
-      this.store.put('runs', run);
-      if (expected && state !== 'cancelled') this.store.setContext(id, {
-        ...this.store.context(id),
-        ownerPid: process.pid
-      });
-      const ticket = this.store.get('tickets', run.ticketId);
-      this.store.put('tickets', {
-        ...ticket,
-        status,
-        version: ticket.version + 1,
-        updatedAt: run.updatedAt
-      });
-      return run;
+      if (opts.from && !opts.from.includes(current.state)) throw new Error('Run changed before the request was applied');
+      if (opts.update || opts.session) {
+        const ctx = this.store.context(id);
+        if (opts.session && opts.session.sessionStartEpoch !== ctx.sessionStartEpoch) throw new Error('Run superseded');
+        if (opts.update) {
+          opts.update(ctx);
+          this.store.setContext(id, ctx);
+        }
+      }
+      return this.transition(current, state, changes);
     });
     this.event(id, 'state.changed', {
       state
     });
     return run;
   }
+  private stopped(id: string, epoch: number | undefined) {
+    return this.store.get('runs', id).state === 'cancelled' || this.store.context(id).sessionStartEpoch !== epoch;
+  }
   private launch(id: string, fn: (signal: AbortSignal) => Promise<void>) {
-    if (this.jobs.has(id)) throw new Error('Run already active');
+    const previous = this.jobs.get(id);
+    const { sessionStartEpoch, work } = this.store.context(id);
     const controller = new AbortController();
+    const stopped = () => this.stopped(id, sessionStartEpoch);
     const monitor = setInterval(() => {
-      if (this.store.get('runs', id).state === 'cancelled') controller.abort();
+      if (stopped()) controller.abort();
     }, 250);
-    const done = Promise.resolve().then(() => {
+    const done = Promise.resolve(previous?.done).then(() => {
+      if (stopped()) controller.abort();
       controller.signal.throwIfAborted();
       return fn(controller.signal);
     }).catch(error => {
-      if (!controller.signal.aborted && this.store.get('runs', id).state !== 'cancelled') {
+      if (!controller.signal.aborted && !stopped()) {
         this.event(id, 'error', {
           summary: String(error)
         });
@@ -346,8 +382,10 @@ export class DrongoOrchestrator {
       }
     }).finally(() => {
       clearInterval(monitor);
-      this.jobs.delete(id);
-      if (this.store.get('runs', id).state === 'cancelled') this.cleanupCancelled(id);
+      if (this.jobs.get(id)?.controller === controller) this.jobs.delete(id);
+      const current = this.store.context(id);
+      if (current.sessionStartEpoch === sessionStartEpoch && this.store.get('runs', id).state === 'cancelled') this.cleanupCancelled(id);
+      if (current.work.id !== work.id && existsSync(work.path)) this.trees.cleanup(work);
     });
     this.jobs.set(id, {
       controller,
@@ -440,20 +478,141 @@ export class DrongoOrchestrator {
     });
     return this.getRun(id);
   }
-  private async plan(id: string, intent: string, autoApprove: boolean | undefined, signal: AbortSignal) {
+  private conversation(id: string, intent: string, ctx: RunContext) {
+    const messages = this.store.list('chat_messages', id);
+    const current = messages.findLastIndex(m => m.role === 'user' && m.content === intent);
+    const recent = messages.slice(Math.max(0, current - 20), Math.max(0, current));
+    return [
+      recent.length && 'Prior conversation:\n' + recent.map(m => m.role + ': ' + m.content).join('\n'),
+      ctx.clarificationHistory?.length && 'Confirmed clarifications:\n' + ctx.clarificationHistory.map(a => a.question + ' — ' + a.answer).join('\n')
+    ].filter(Boolean).join('\n\n');
+  }
+  private async plan(id: string, intent: string, autoApprove: boolean | undefined, signal: AbortSignal, opts?: { skipClarification?: boolean }) {
     const ctx = this.store.context(id);
-    const plan = await this.trees.inspect(ctx.work, ctx.work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, 'Write an implementation plan for:\n' + intent, [], signal));
+    const canClarify = !opts?.skipClarification && (ctx.clarificationHistory?.length ?? 0) < 6;
+    const prompt = [this.conversation(id, intent, ctx), 'Write a concise implementation plan for:\n' + intent,
+      canClarify && 'Only for genuine ambiguity or key decisions needing user confirmation, respond ONLY with JSON in this format: {"status":"needs_clarification","summary":"...","questions":[{"id":"q1","header":"...","question":"...","options":[{"id":"o1","label":"...","description":"...","recommended":true}],"allowCustom":true}]}',
+      'In all other cases, output the concise implementation plan directly.'].filter(Boolean).join('\n\n');
+    const plan = await this.trees.inspect(ctx.work, ctx.work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, prompt, [], signal));
     signal.throwIfAborted();
     if (!plan.result.ok) throw new Error(plan.result.text);
-    ctx.plan = plan.result.text;
-    this.store.setContext(id, ctx);
-    this.chat(id, 'commander', ctx.plan);
-    if (autoApprove ?? this.config.features.autoApprovePlan) {
-      await this.execute(id, ctx, signal);
-    } else {
-      this.store.setContext(id, { ...ctx, ownerPid: undefined });
-      this.state(id, 'awaiting_approval');
+    const clarification = canClarify && parseClarification(plan.result.text);
+    if (clarification) {
+      const pending = { ...clarification, id: randomUUID(), runId: id, createdAt: now() };
+      this.state(id, 'paused', {}, { from: ['planning'], session: ctx, update: context => {
+        context.pendingClarification = pending;
+        context.pendingAutoApprove = autoApprove;
+        context.ownerPid = undefined;
+      } });
+      this.event(id, 'decision.requested', { clarificationId: pending.id, count: pending.questions.length, summary: pending.summary }, plan.attempt);
+      return;
     }
+    ctx.plan = plan.result.text;
+    const approved = autoApprove ?? this.config.features.autoApprovePlan;
+    this.store.transaction(() => {
+      if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
+      if (!approved) ctx.ownerPid = undefined;
+      this.store.setContext(id, ctx);
+      this.chat(id, 'commander', plan.result.text);
+      if (!approved) this.transition(this.store.get('runs', id), 'awaiting_approval');
+    });
+    if (approved) await this.execute(id, ctx, signal);
+    else this.event(id, 'state.changed', { state: 'awaiting_approval' });
+  }
+  answerClarification(id: string, req: ClarifyRunRequest): RunDetailSnapshot {
+    let autoApprove = req.autoApprove;
+    if ([req.skip, autoApprove].some(v => v !== undefined && typeof v !== 'boolean')) throw new Error('Invalid clarification flag');
+    const run = this.store.transaction(() => {
+      const current = this.store.get('runs', id);
+      const ctx = this.store.context(id);
+      const pending = ctx.pendingClarification;
+      if (current.state !== 'paused' || !pending || pending.id !== req.clarificationId) throw new Error('Clarification is no longer pending');
+      if (!req.skip && !Array.isArray(req.answers)) throw new Error('Expected clarification answers');
+      const confirmed = (req.skip ? [] : req.answers).map(a => {
+        const question = pending.questions.find(q => q.id === a?.questionId);
+        if (!question) throw new Error('Invalid clarification question');
+        const option = question.options.find(o => o.id === a.optionId);
+        if (a.optionId !== undefined && !option) throw new Error('Invalid clarification option');
+        const custom = typeof a.customText === 'string' && a.customText.trim();
+        if (custom && !question.allowCustom) throw new Error('Custom answer is disabled');
+        const answer = [option?.label, custom].filter(Boolean).join(' — ');
+        if (!answer) throw new Error('Missing clarification answer');
+        return { question: question.question, answer };
+      });
+      if (!req.skip && (confirmed.length !== pending.questions.length || new Set(req.answers.map(a => a.questionId)).size !== confirmed.length)) throw new Error('Answer each clarification question once');
+      ctx.clarificationHistory = [...(ctx.clarificationHistory ?? []), ...confirmed];
+      autoApprove ??= ctx.pendingAutoApprove;
+      ctx.pendingClarification = undefined;
+      ctx.pendingAutoApprove = undefined;
+      ctx.ownerPid = process.pid;
+      this.store.setContext(id, ctx);
+      this.chat(id, 'user', req.skip ? 'Skipped clarification.' : confirmed.map(a => a.question + ' — ' + a.answer).join('\n'));
+      return this.transition(current, 'planning');
+    });
+    this.event(id, 'decision.resolved', { clarificationId: req.clarificationId, skipped: !!req.skip });
+    this.event(id, 'state.changed', { state: 'planning' });
+    this.launch(id, signal => this.plan(id, run.intent, autoApprove, signal, { skipClarification: true }));
+    return this.getRun(id);
+  }
+  private advanceSession(run: Run, ctx: RunContext) {
+    // Stamp legacy steps before advancing their first explicit round boundary.
+    for (const step of this.store.list('steps', run.id)) {
+      if (step.sessionStartEpoch === undefined) this.store.put('steps', { ...step, sessionStartEpoch: ctx.sessionStartEpoch ?? 0 });
+    }
+    ctx.sessionStartEpoch = run.leaseEpoch + 1;
+    return ctx.sessionStartEpoch;
+  }
+  private updateGoal(run: Run, prompt: string) {
+    const { hash: oldHash, ...body } = run.mandate;
+    body.goal = prompt;
+    body.criteria = body.criteria.map(c => c.id === 'AC-1' ? { ...c, description: prompt } : c);
+    run.mandate = { ...body, hash: hash(JSON.stringify(body)) };
+    run.intent = prompt;
+  }
+  continueRun(id: string, req: ContinueRunRequest): RunDetailSnapshot {
+    if (typeof req.message !== 'string' || !req.message.trim()) throw new Error('A non-empty message is required');
+    if (req.autoApprove !== undefined && typeof req.autoApprove !== 'boolean') throw new Error('Invalid autoApprove flag');
+    const message = req.message.trim();
+    let fresh: Workspace | undefined;
+    try {
+      this.store.transaction(() => {
+        const run = this.store.get('runs', id);
+        if (inFlight.includes(run.state)) throw new Error('Run is already active');
+        const ctx = this.store.context(id);
+        const epoch = this.advanceSession(run, ctx);
+        ctx.publishedSha ??= ctx.delivery?.candidateSha;
+        if (run.pendingCancellation || !existsSync(ctx.work.path)) {
+          // A cancelled executor may still be writing to its checkout.
+          fresh = this.trees.create(id + '-turn-' + epoch);
+          if (ctx.publishedSha && fresh.copy) {
+            const source = existsSync(ctx.work.path) && !ctx.work.unborn ? ctx.work.path : this.projectRoot;
+            git(fresh.path, ['fetch', '--no-tags', source, 'refs/heads/drongo/*:refs/heads/drongo/*']);
+          }
+          ctx.work = fresh;
+        }
+        ctx.work = this.trees.rewind(ctx.work, ctx.publishedSha);
+        ctx.work.baseSha = ctx.publishedSha ?? ctx.work.baseSha;
+        ctx.plan = undefined;
+        ctx.pendingClarification = undefined;
+        ctx.pendingAutoApprove = undefined;
+        ctx.userFeedback = undefined;
+        ctx.verifierFeedback = undefined;
+        ctx.feedbackRound = undefined;
+        ctx.delivery = undefined;
+        ctx.ownerPid = process.pid;
+        this.store.setContext(id, ctx);
+        this.updateGoal(run, message);
+        const { updatedAt } = this.transition(run, 'planning', { baseSha: ctx.work.baseSha, leaseEpoch: epoch,
+          reworkRound: 0, error: undefined, pendingCancellation: undefined });
+        this.store.put('chat_messages', { id: randomUUID(), runId: id, role: 'user', content: message, createdAt: updatedAt });
+      });
+    } catch (error) {
+      if (fresh) this.trees.cleanup(fresh);
+      throw error;
+    }
+    this.event(id, 'state.changed', { state: 'planning' });
+    this.launch(id, signal => this.plan(id, message, req.autoApprove, signal));
+    return this.getRun(id);
   }
   async editLastPrompt(id: string, prompt: string, autoApprove?: boolean): Promise<RunDetailSnapshot> {
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('A non-empty prompt is required');
@@ -462,7 +621,7 @@ export class DrongoOrchestrator {
     const current = this.store.get('runs', id);
     const job = this.jobs.get(id);
     if (inFlight.includes(current.state)) {
-      this.state(id, 'cancelled', { pendingCancellation: 'edit-prompt' }, inFlight);
+      this.state(id, 'cancelled', { pendingCancellation: 'edit-prompt' }, { from: inFlight });
     }
     if (job) {
       job.controller.abort();
@@ -487,17 +646,15 @@ export class DrongoOrchestrator {
       const context = this.store.context(id);
       if (inFlight.includes(run.state) || (context.sessionStartEpoch ?? 0) > current.leaseEpoch) throw new Error('Another request already restarted this run');
       const users = this.store.list('chat_messages', id).filter(m => m.role === 'user');
-      const last = users.at(-1);
-      const revision = users.length >= 2 && context.delivery ? last?.deliverySummary ?? context.delivery : undefined;
+      const last = users.findLast(m => m.content === (context.userFeedback ?? run.intent)) ?? users.at(-1);
+      const revision = context.delivery && (last?.deliverySummary ?? (context.userFeedback ? context.delivery : undefined));
       const ticket = this.store.get('tickets', run.ticketId);
       const updatedAt = now();
       context.publishedSha ??= context.delivery?.candidateSha;
       context.work = this.trees.rewind(context.work, revision?.candidateSha ?? (context.publishedSha ? run.baseSha : undefined));
-      // Stamp legacy steps before advancing their first explicit round boundary.
-      for (const step of this.store.list('steps', id)) {
-        if (step.sessionStartEpoch === undefined) this.store.put('steps', { ...step, sessionStartEpoch: context.sessionStartEpoch ?? 0 });
-      }
-      context.sessionStartEpoch = run.leaseEpoch + 1;
+      const epoch = this.advanceSession(run, context);
+      context.pendingClarification = undefined;
+      context.pendingAutoApprove = undefined;
       context.ownerPid = process.pid;
       context.userFeedback = revision ? prompt : undefined;
       context.verifierFeedback = undefined;
@@ -506,17 +663,13 @@ export class DrongoOrchestrator {
       if (!revision) {
         context.plan = undefined;
         ticket.intent = prompt;
-        run.intent = prompt;
+        this.updateGoal(run, prompt);
         run.title = prompt.slice(0, 60);
-        const { hash: oldHash, ...body } = run.mandate;
-        body.goal = prompt;
-        body.criteria = body.criteria.map(c => c.id === 'AC-1' ? { ...c, description: prompt } : c);
-        run.mandate = { ...body, hash: hash(JSON.stringify(body)) };
       }
       this.store.setContext(id, context);
       this.store.put('runs', {
         ...run, baseSha: context.work.baseSha, state: revision ? 'executing' : 'planning',
-        error: undefined, pendingCancellation: undefined, leaseEpoch: context.sessionStartEpoch,
+        error: undefined, pendingCancellation: undefined, leaseEpoch: epoch,
         version: run.version + 1, updatedAt
       });
       this.store.put('tickets', { ...ticket, status: 'active', version: ticket.version + 1, updatedAt });
@@ -535,19 +688,27 @@ export class DrongoOrchestrator {
   approveRun(id: string) {
     const run = this.store.get('runs', id);
     if (!['awaiting_approval', 'paused'].includes(run.state)) throw new Error('Run is not awaiting approval');
+    this.state(id, 'executing', {}, { from: ['awaiting_approval', 'paused'], update: context => {
+      if (context.pendingClarification) throw new Error('Clarification is pending');
+      context.ownerPid = process.pid;
+    } });
     const ctx = this.store.context(id);
-    this.state(id, 'executing', {}, ['awaiting_approval', 'paused']);
-    ctx.ownerPid = process.pid;
-    this.store.setContext(id, ctx);
     this.launch(id, signal => this.execute(id, ctx, signal));
     return this.getRun(id);
   }
   cancelRun(id: string) {
-    const run = this.store.get('runs', id);
-    if (isActiveRun(run.state)) {
+    const previous = this.store.transaction(() => {
+      const run = this.store.get('runs', id);
+      if (!isActiveRun(run.state)) return;
+      const ctx = this.store.context(id);
+      this.store.setContext(id, { ...ctx, pendingClarification: undefined, pendingAutoApprove: undefined });
+      this.transition(run, 'cancelled', { pendingCancellation: 'cancel' });
+      return run.state;
+    });
+    if (previous) {
       this.jobs.get(id)?.controller.abort();
-      this.state(id, 'cancelled', { pendingCancellation: 'cancel' });
-      if (!this.jobs.has(id) && ['paused', 'awaiting_approval'].includes(run.state)) this.cleanupCancelled(id);
+      if (!this.jobs.has(id) && ['paused', 'awaiting_approval'].includes(previous)) this.cleanupCancelled(id);
+      this.event(id, 'state.changed', { state: 'cancelled' });
     }
     return this.getRun(id);
   }
@@ -617,7 +778,7 @@ export class DrongoOrchestrator {
       workspacePath: cwd
     };
     this.store.transaction(() => {
-      if (this.store.get('runs', id).state === 'cancelled') throw new Error('Run cancelled');
+      if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
       this.store.put('runs', {
         ...run,
         leaseEpoch: attempt.leaseEpoch,
@@ -682,7 +843,8 @@ export class DrongoOrchestrator {
     const finishedAt = now();
     const ctxLimit = contextWindowLimit(profile.adapter, result.usage?.actualModel || profile.model);
     const ctxUsed = contextUsed(result, prompt, manifest.effectivePrompt);
-    attempt.outcome = signal.aborted ? 'cancelled' : result.ok ? 'succeeded' : 'failed';
+    const cancelled = signal.aborted || this.stopped(id, ctx.sessionStartEpoch);
+    attempt.outcome = cancelled ? 'cancelled' : result.ok ? 'succeeded' : 'failed';
     attempt.sessionRef = result.sessionRef;
     attempt.finishedAt = finishedAt;
     attempt.summary = result.text.slice(-4000);
@@ -723,6 +885,7 @@ export class DrongoOrchestrator {
       }, attempt, 'host_observed');
     }
     signal.throwIfAborted();
+    if (cancelled) throw new Error('Run cancelled');
     return {
       profile,
       attempt,
@@ -736,8 +899,8 @@ export class DrongoOrchestrator {
     } = ctx;
     const commands = ctx.gates ?? this.commands(ctx.dryRun, work.path);
     for (;;) {
-      const run = this.state(id, 'executing');
-      const task = [run.intent, ctx.plan, ctx.userFeedback && 'User rework requirement: ' + ctx.userFeedback,
+      const run = this.state(id, 'executing', {}, { session: ctx });
+      const task = [run.intent, this.conversation(id, run.intent, ctx), ctx.plan, ctx.userFeedback && 'User rework requirement: ' + ctx.userFeedback,
         ctx.verifierFeedback && 'Verifier retry feedback: ' + ctx.verifierFeedback,
         'Implement in this workspace, or return a unified git diff for host application.'].filter(Boolean).join('\n\n');
       const worker = await this.attempt(id, ctx, 'worker', work.path, task, [], signal);
@@ -772,7 +935,8 @@ export class DrongoOrchestrator {
         this.checkWrite(permissions, f.path);
       }
       const sha = this.trees.commit(work);
-      this.state(id, 'verifying');
+      this.state(id, 'verifying', {}, { session: ctx });
+      signal.throwIfAborted();
       const prevGates = this.store.list('steps', id).filter(s => isCurrentStep(s, ctx) && s.kind === 'gate');
       const gateStep: Step = {
         id: randomUUID(),
@@ -861,22 +1025,22 @@ export class DrongoOrchestrator {
         gateBundleHash: hash(JSON.stringify(gateResults))
       }, review.attempt);
       if (pass) {
-        this.state(id, 'integrating');
-        const resultBranch = this.trees.publish(work, sha, ctx.publishedSha ?? ctx.delivery?.candidateSha);
-        ctx.publishedSha = sha;
-        ctx.delivery = {
-          runId: id,
-          resultBranch,
-          baseSha: work.baseSha,
-          candidateSha: sha,
-          filesChanged: this.trees.changes(work, sha),
-          gatePassed: true,
-          verdict,
-          diffPreview: diff.slice(0, 100000)
-        };
-        this.store.setContext(id, ctx);
-        this.chat(id, 'commander', reasons);
-        this.state(id, 'succeeded');
+        this.state(id, 'integrating', {}, { session: ctx });
+        signal.throwIfAborted();
+        const filesChanged = this.trees.changes(work, sha);
+        const resultBranch = this.store.transaction(() => {
+          const current = this.store.get('runs', id);
+          if (current.state !== 'integrating' || this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
+          const branch = this.trees.publish(work, sha, ctx.publishedSha ?? ctx.delivery?.candidateSha, id);
+          ctx.publishedSha = sha;
+          ctx.delivery = { runId: id, resultBranch: branch, baseSha: work.baseSha, candidateSha: sha,
+            filesChanged, gatePassed: true, verdict, diffPreview: diff.slice(0, 100000) };
+          this.store.setContext(id, ctx);
+          this.chat(id, 'commander', reasons);
+          this.transition(current, 'succeeded');
+          return branch;
+        });
+        this.event(id, 'state.changed', { state: 'succeeded' });
         this.event(id, 'delivery.ready', {
           resultBranch,
           candidateSha: sha
@@ -885,10 +1049,9 @@ export class DrongoOrchestrator {
       }
       if (run.reworkRound >= run.mandate.maxReworkRounds) throw new Error('Rework limit reached: ' + reasons);
       ctx.verifierFeedback = reasons;
-      this.store.setContext(id, ctx);
       this.state(id, 'executing', {
         reworkRound: run.reworkRound + 1
-      });
+      }, { session: ctx, update: context => { context.verifierFeedback = reasons; } });
     }
   }
   deliverRun(id: string, req: DeliverRunRequest) {
