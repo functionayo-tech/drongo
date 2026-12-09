@@ -23,8 +23,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
-import { LiveProcessCard } from './LiveProcessCard';
+import { LiveProcessCard, StepTraceEntries } from './LiveProcessCard';
 import { WorkflowGraph } from './WorkflowGraph';
+import { buildRunTrace } from '../runTrace';
 
 interface StudioWorkspaceProps {
   messages: BossChatMessage[];
@@ -34,6 +35,7 @@ interface StudioWorkspaceProps {
   showUsageInInspector: boolean;
   showContextStrip: boolean;
   inspectorOpen: boolean;
+  onOpenInspector?: () => void;
   autoApprovePlan: boolean;
   onToggleAutoApprove: (next: boolean) => void;
   onOpenUsageDrawer: () => void;
@@ -180,6 +182,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   showUsageInInspector,
   showContextStrip,
   inspectorOpen,
+  onOpenInspector,
   autoApprovePlan,
   onToggleAutoApprove,
   onOpenUsageDrawer,
@@ -213,29 +216,58 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     if (await onEditLastPrompt(activeRun.run.id, prompt.trim())) closeEditor();
   };
   const [auxTab, setAuxTab] = useState<AuxTab>('flow');
-  const [selectedStepId, setSelectedStepId] = useState<string | undefined>(undefined);
+  const [manualStepId, setManualStepId] = useState<string | undefined>(undefined);
+  const [followLive, setFollowLive] = useState(true);
+  const [selectionNonce, setSelectionNonce] = useState(0);
+
+  const traceModel = useMemo(
+    () => (activeRun ? buildRunTrace(activeRun) : undefined),
+    [activeRun]
+  );
 
   const steps = activeRun?.steps ?? [];
-  const selectedStep = useMemo(
-    () => steps.find((s) => s.id === selectedStepId) ?? steps[steps.length - 1],
-    [steps, selectedStepId]
-  );
+  const effectiveSelectedStepId = followLive
+    ? traceModel?.defaultSelectedStepId
+    : manualStepId ?? traceModel?.defaultSelectedStepId;
 
-  const stepAttempts = useMemo(
-    () =>
-      (activeRun?.attempts ?? []).filter(
-        (a) => selectedStep && a.stepId === selectedStep.id
-      ),
-    [activeRun, selectedStep]
-  );
+  const selectedTrace = useMemo(() => {
+    if (!traceModel) return undefined;
+    if (effectiveSelectedStepId && traceModel.traceById.has(effectiveSelectedStepId)) {
+      return traceModel.traceById.get(effectiveSelectedStepId);
+    }
+    return traceModel.traces[traceModel.traces.length - 1];
+  }, [traceModel, effectiveSelectedStepId]);
 
-  const stepVerdicts = useMemo(
-    () =>
-      (activeRun?.verdicts ?? []).filter(
-        (v) => selectedStep && v.stepId === selectedStep.id
-      ),
-    [activeRun, selectedStep]
-  );
+  const selectedStep = selectedTrace?.step;
+  const stepAttempts = selectedTrace?.attempts ?? [];
+  const stepVerdicts = selectedTrace?.verdicts ?? [];
+
+  const handleSelectStep = (
+    stepId: string,
+    opts?: { openInspector?: boolean; fromGraph?: boolean }
+  ) => {
+    setManualStepId(stepId);
+    setFollowLive(false);
+    if (opts?.fromGraph) {
+      setSelectionNonce((n) => n + 1);
+    }
+    if (opts?.openInspector) {
+      setAuxTab('flow');
+      onOpenInspector?.();
+    }
+  };
+
+  // Split messages chronologically around the initiating user prompt so LiveProcessCard
+  // renders right beneath the user prompt and ABOVE the final commander response/delivery.
+  const lastUserIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return i;
+    }
+    return -1;
+  }, [messages]);
+
+  const preProcessMessages = lastUserIndex >= 0 ? messages.slice(0, lastUserIndex + 1) : messages;
+  const postProcessMessages = lastUserIndex >= 0 ? messages.slice(lastUserIndex + 1) : [];
 
   const handleSend = async () => {
     const trimmed = draft.trim();
@@ -276,8 +308,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   key={s.id}
                   className={`agent-ctx-pill ${selectedStep?.id === s.id ? 'active' : ''}`}
                   onClick={() => {
-                    setSelectedStepId(s.id);
-                    setAuxTab('flow');
+                    handleSelectStep(s.id, { openInspector: true, fromGraph: true });
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
@@ -314,52 +345,144 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                 <p>{t('emptyDesc')}</p>
               </div>
             ) : (
-              messages.map((msg) => (
-                <div key={msg.id} className={`msg-row ${msg.role}`}>
-                  <div className="msg-label">
-                    {msg.id === lastUser?.id && edit === null && (
-                      <button className="icon-btn prompt-pencil" disabled={busy} title={t('editPrompt')}
-                        aria-label={t('editPrompt')} onClick={openEditor}>
-                        <Pencil size={13} />
-                      </button>
-                    )}
-                    <span>
-                      {msg.role === 'user'
-                        ? t('roleUser')
-                        : msg.role === 'commander'
-                          ? t('roleCommander')
-                          : t('roleSystem')}
-                    </span>
-                    <span className="mono">
-                      {new Date(msg.createdAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                  </div>
+              <>
+                {preProcessMessages.map((msg) => (
+                  <div key={msg.id} className={`msg-row ${msg.role}`}>
+                    <div className="msg-label">
+                      {msg.id === lastUser?.id && edit === null && (
+                        <button className="icon-btn prompt-pencil" disabled={busy} title={t('editPrompt')}
+                          aria-label={t('editPrompt')} onClick={openEditor}>
+                          <Pencil size={13} />
+                        </button>
+                      )}
+                      <span>
+                        {msg.role === 'user'
+                          ? t('roleUser')
+                          : msg.role === 'commander'
+                            ? t('roleCommander')
+                            : t('roleSystem')}
+                      </span>
+                      <span className="mono">
+                        {new Date(msg.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
 
-                  {msg.id === lastUser?.id && edit !== null ? (
-                    <form className="prompt-editor" onSubmit={e => { e.preventDefault(); void resend(edit); }}>
-                      <textarea ref={editor} autoFocus aria-label={t('editPrompt')} value={edit} readOnly={busy}
-                        rows={Math.min(10, Math.max(3, edit.split('\n').length))}
-                        onChange={e => setEdit(e.target.value)}
-                        onKeyDown={e => {
-                          if (e.nativeEvent.isComposing || busy) return;
-                          if (e.key === 'Escape') { e.preventDefault(); closeEditor(); }
-                          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                            e.preventDefault();
-                            void resend(edit);
-                          }
-                        }}
-                      />
-                      <div className="prompt-actions">
-                        <button type="button" className="btn btn-xs" disabled={busy} onClick={closeEditor}>{t('cancel')}</button>
-                        <button className="btn btn-cta btn-xs" disabled={busy || !edit.trim()}>{t('saveResend')}</button>
+                    {msg.id === lastUser?.id && edit !== null ? (
+                      <form className="prompt-editor" onSubmit={e => { e.preventDefault(); void resend(edit); }}>
+                        <textarea ref={editor} autoFocus aria-label={t('editPrompt')} value={edit} readOnly={busy}
+                          rows={Math.min(10, Math.max(3, edit.split('\n').length))}
+                          onChange={e => setEdit(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.nativeEvent.isComposing || busy) return;
+                            if (e.key === 'Escape') { e.preventDefault(); closeEditor(); }
+                            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                              e.preventDefault();
+                              void resend(edit);
+                            }
+                          }}
+                        />
+                        <div className="prompt-actions">
+                          <button type="button" className="btn btn-xs" disabled={busy} onClick={closeEditor}>{t('cancel')}</button>
+                          <button className="btn btn-cta btn-xs" disabled={busy || !edit.trim()}>{t('saveResend')}</button>
+                        </div>
+                      </form>
+                    ) : msg.role === 'user' ? (
+                      <div className="msg-user-pill">{msg.content}</div>
+                    ) : (
+                      <div className="msg-assistant-body">
+                        {msg.content}
+                        {msg.deliverySummary && activeRun && (
+                          <DeliverySheet
+                            delivery={msg.deliverySummary}
+                            busy={busy}
+                            onDeliver={(action, feedback) =>
+                              void onDeliverRun(activeRun.run.id, action, feedback)
+                            }
+                            onOpenDiffTab={() => {
+                              setAuxTab('diff');
+                              onOpenInspector?.();
+                            }}
+                            t={t}
+                          />
+                        )}
                       </div>
-                    </form>
-                  ) : msg.role === 'user' ? (
-                    <div className="msg-user-pill">{msg.content}</div>
-                  ) : (
+                    )}
+                  </div>
+                ))}
+
+                {activeRun && traceModel && (
+                  <LiveProcessCard
+                    runId={activeRun.run.id}
+                    runState={activeRun.run.state}
+                    model={traceModel}
+                    selectedStepId={selectedStep?.id}
+                    selectionNonce={selectionNonce}
+                    onSelectStep={handleSelectStep}
+                    t={t}
+                  />
+                )}
+
+                {activeRun?.run.state === 'awaiting_approval' && (
+                  <div className="sheet" style={{ borderColor: 'var(--border-focus)' }}>
+                    <div style={{ fontWeight: 600 }}>{t('planReadyTitle')}</div>
+                    <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                      {t('planReadyDesc', { count: activeRun.steps.length })}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                      <button
+                        className="btn btn-cta btn-xs"
+                        disabled={busy}
+                        onClick={() => void onApproveRun(activeRun.run.id)}
+                      >
+                        <Play size={12} /> {t('approveAndRun')}
+                      </button>
+                      <button
+                        className="btn btn-xs"
+                        disabled={busy}
+                        onClick={() => void onCancelRun(activeRun.run.id)}
+                      >
+                        {t('cancelRun')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {failedRun && (
+                  <div className="sheet prompt-failure" role="status">
+                    <strong><XCircle size={15} /> {t('runFailed')}</strong>
+                    {!(traceModel && (traceModel.traces.some((tr) => tr.errors.length > 0) || traceModel.looseErrors.length > 0)) && (
+                      <p>{typeof failure === 'string' && failure.trim()
+                        ? failure.trim().split(/\r?\n/, 1)[0].slice(0, 300) : t('failureUnknown')}</p>
+                    )}
+                    {lastUser && (
+                      <div className="prompt-actions">
+                        <button className="btn btn-xs" disabled={busy} onClick={openEditor}>
+                          <Pencil size={12} /> {t('editPrompt')}
+                        </button>
+                        <button className="btn btn-xs" disabled={busy} onClick={() => void resend(lastUser.content)}>
+                          <RotateCcw size={12} /> {t('retryPrompt')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {postProcessMessages.map((msg) => (
+                  <div key={msg.id} className={`msg-row ${msg.role}`}>
+                    <div className="msg-label">
+                      <span>
+                        {msg.role === 'commander' ? t('roleCommander') : t('roleSystem')}
+                      </span>
+                      <span className="mono">
+                        {new Date(msg.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
                     <div className="msg-assistant-body">
                       {msg.content}
                       {msg.deliverySummary && activeRun && (
@@ -369,68 +492,17 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                           onDeliver={(action, feedback) =>
                             void onDeliverRun(activeRun.run.id, action, feedback)
                           }
-                          onOpenDiffTab={() => setAuxTab('diff')}
+                          onOpenDiffTab={() => {
+                            setAuxTab('diff');
+                            onOpenInspector?.();
+                          }}
                           t={t}
                         />
                       )}
                     </div>
-                  )}
-                </div>
-              ))
-            )}
-
-            {activeRun && (
-              <LiveProcessCard
-                activeRun={activeRun}
-                onSelectStep={(stepId) => {
-                  setSelectedStepId(stepId);
-                  setAuxTab('flow');
-                }}
-                t={t}
-              />
-            )}
-
-            {failedRun && (
-              <div className="sheet prompt-failure" role="status">
-                <strong><XCircle size={15} /> {t('runFailed')}</strong>
-                <p>{typeof failure === 'string' && failure.trim()
-                  ? failure.trim().split(/\r?\n/, 1)[0].slice(0, 300) : t('failureUnknown')}</p>
-                {lastUser && (
-                  <div className="prompt-actions">
-                    <button className="btn btn-xs" disabled={busy} onClick={openEditor}>
-                      <Pencil size={12} /> {t('editPrompt')}
-                    </button>
-                    <button className="btn btn-xs" disabled={busy} onClick={() => void resend(lastUser.content)}>
-                      <RotateCcw size={12} /> {t('retryPrompt')}
-                    </button>
                   </div>
-                )}
-              </div>
-            )}
-
-            {activeRun?.run.state === 'awaiting_approval' && (
-              <div className="sheet" style={{ borderColor: 'var(--border-focus)' }}>
-                <div style={{ fontWeight: 600 }}>{t('planReadyTitle')}</div>
-                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
-                  {t('planReadyDesc', { count: activeRun.steps.length })}
-                </div>
-                <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                  <button
-                    className="btn btn-cta btn-xs"
-                    disabled={busy}
-                    onClick={() => void onApproveRun(activeRun.run.id)}
-                  >
-                    <Play size={12} /> {t('approveAndRun')}
-                  </button>
-                  <button
-                    className="btn btn-xs"
-                    disabled={busy}
-                    onClick={() => void onCancelRun(activeRun.run.id)}
-                  >
-                    {t('cancelRun')}
-                  </button>
-                </div>
-              </div>
+                ))}
+              </>
             )}
           </div>
         </div>
@@ -558,27 +630,45 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               <div style={{ color: 'var(--ink-muted)', fontSize: 12.5, padding: 12 }}>
                 {t('noActiveRun')}
               </div>
-            ) : auxTab === 'flow' ? (
+            ) : auxTab === 'flow' && traceModel ? (
               <>
                 <WorkflowGraph
-                  steps={steps}
-                  gateResults={activeRun.verdicts[activeRun.verdicts.length - 1]?.gateResults}
+                  model={traceModel}
+                  delivery={activeRun.delivery}
                   reworkRound={activeRun.run.reworkRound}
                   selectedStepId={selectedStep?.id}
-                  onSelectStep={(id) => setSelectedStepId(id)}
+                  followLive={followLive}
+                  onToggleFollowLive={() => {
+                    setFollowLive((v) => !v);
+                    setManualStepId(undefined);
+                  }}
+                  onSelectStep={(id) => handleSelectStep(id, { fromGraph: true })}
+                  onSelectDeliver={() => setAuxTab('diff')}
                   t={t}
                 />
 
-                {selectedStep && (
+                {selectedStep && selectedTrace && (
                   <div className="sheet" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                       <div>
                         <div style={{ fontWeight: 600, fontSize: 13.5 }}>{selectedStep.title}</div>
                         <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 2 }}>
-                          {selectedStep.assignedProfileName} · {selectedStep.assignedModel}
+                          {selectedStep.kind === 'gate'
+                            ? selectedStep.description || t('stageGate')
+                            : [selectedStep.assignedProfileName ?? selectedStep.assignedAdapter, selectedStep.assignedModel]
+                                .filter(Boolean)
+                                .join(' · ')}
                         </div>
                       </div>
                       <span className={`badge ${selectedStep.role}`}>{selectedStep.role}</span>
+                    </div>
+
+                    {/* Step's own live thinking, tools, gates & errors inside Inspector too */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
+                        {t('stepActivityTitle')}
+                      </div>
+                      <StepTraceEntries trace={selectedTrace} t={t} compact />
                     </div>
 
                     {selectedStep.contextLimitTokens && (

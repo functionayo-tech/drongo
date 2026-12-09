@@ -224,6 +224,15 @@ test('bad candidate → host failure → REJECT → repaired candidate → host 
   assert.equal(new Set(s.steps.map(step => step.sessionStartEpoch)).size, 1);
   assert.deepEqual(s.history.steps, []);
   assert.deepEqual(s.verdicts.map(v => v.gateResults[0].exitCode), [1, 0]);
+  const gateSteps = s.steps.filter(step => step.kind === 'gate');
+  assert.deepEqual(gateSteps.map(step => step.revision), [1, 2]);
+  assert.deepEqual(
+    s.events.filter(e => e.kind === 'gate.finished').map(e => ({ stepId: e.stepId, passed: e.payload.passed })),
+    [
+      { stepId: gateSteps[0].id, passed: false },
+      { stepId: gateSteps[1].id, passed: true }
+    ]
+  );
   assert.equal(s.attempts.find(a => a.ordinal === 1 && a.summary === 'worker patch 1')?.outcome, 'failed');
   assert.equal(s.run.reworkRound, 1);
   assert.equal(s.delivery?.candidateSha, s.verdicts[1].candidateSha);

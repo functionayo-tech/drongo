@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { setCsrfToken, studioApi } from './api';
 import { createTranslator, type Locale } from './i18n';
+import { mergeRunSnapshot } from './runTrace';
 import { StudioWorkspace } from './components/StudioWorkspace';
 import { TeamRosterView } from './components/TeamRosterView';
 import { InstructionsView } from './components/InstructionsView';
@@ -235,7 +236,8 @@ export default function App() {
   const updateRun = (snap: RunDetailSnapshot) => {
     setData(prev => {
       if (!prev || prev.activeRun?.run.id !== snap.run.id || prev.activeRun.run.version > snap.run.version) return prev;
-      return { ...prev, activeRun: snap, runs: prev.runs.map(r => r.id === snap.run.id ? snap.run : r) };
+      const merged = mergeRunSnapshot(prev.activeRun, snap);
+      return { ...prev, activeRun: merged, runs: prev.runs.map(r => r.id === merged.run.id ? merged.run : r) };
     });
   };
 
@@ -1146,6 +1148,7 @@ export default function App() {
             }
             showContextStrip={showContextStrip}
             inspectorOpen={inspectorOpen}
+            onOpenInspector={() => setInspectorOpen(true)}
             autoApprovePlan={data.config.features.autoApprovePlan}
             onToggleAutoApprove={(next) =>
               void handleSaveConfig({

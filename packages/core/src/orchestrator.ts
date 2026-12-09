@@ -268,7 +268,7 @@ export class DrongoOrchestrator {
       this.bus.off(id, listener);
     };
   }
-  private event(runId: string, kind: AgentEvent['kind'], payload: AgentEvent['payload'], attempt?: Attempt, source: AgentEvent['source'] = 'host_observed') {
+  private event(runId: string, kind: AgentEvent['kind'], payload: AgentEvent['payload'], attempt?: Attempt, source: AgentEvent['source'] = 'host_observed', stepId?: string) {
     let epoch = attempt?.leaseEpoch;
     if (epoch === undefined) {
       try { epoch = this.store.get('runs', runId).leaseEpoch; } catch { /* ignore */ }
@@ -281,7 +281,7 @@ export class DrongoOrchestrator {
       source,
       observedAt: now(),
       attemptId: attempt?.id,
-      stepId: attempt?.stepId,
+      stepId: stepId ?? attempt?.stepId,
       epoch
     });
     this.bus.emit(runId, event);
@@ -773,6 +773,7 @@ export class DrongoOrchestrator {
       }
       const sha = this.trees.commit(work);
       this.state(id, 'verifying');
+      const prevGates = this.store.list('steps', id).filter(s => isCurrentStep(s, ctx) && s.kind === 'gate');
       const gateStep: Step = {
         id: randomUUID(),
         runId: id,
@@ -783,15 +784,26 @@ export class DrongoOrchestrator {
         state: 'running',
         title: 'Host acceptance gates',
         description: commands.map(g => g.id).join(', '),
-        revision: worker.attempt.ordinal,
+        revision: prevGates.length + 1,
         deps: [worker.attempt.stepId],
         startedAt: now()
       };
       this.store.put('steps', gateStep);
+      this.event(id, 'step.started', {
+        kind: 'gate',
+        role: 'verifier',
+        title: gateStep.title,
+      }, undefined, 'host_observed', gateStep.id);
       let gateResults: GateCommandResult[];
       try {
         gateResults = await this.trees.inspect(work, sha, cwd => this.gate.run(cwd, commands, signal));
         gateStep.state = gateResults.every(g => g.passed) ? 'succeeded' : 'failed';
+        for (const result of gateResults) {
+          this.event(id, 'gate.finished', {
+            ...result,
+            candidateSha: sha
+          }, undefined, 'host_observed', gateStep.id);
+        }
       } catch (error) {
         gateStep.state = signal.aborted ? 'cancelled' : 'failed';
         throw error;
@@ -800,12 +812,10 @@ export class DrongoOrchestrator {
           ...gateStep,
           finishedAt: now()
         });
-      }
-      for (const result of gateResults) {
-        this.event(id, 'gate.finished', {
-          ...result,
-          candidateSha: sha
-        });
+        this.event(id, 'step.finished', {
+          kind: 'gate',
+          state: gateStep.state,
+        }, undefined, 'host_observed', gateStep.id);
       }
       const diff = this.trees.diff(work, sha);
       const review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, 'Review this candidate against the goal as amended by any user rework requirement, and check the host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.\n' + JSON.stringify({

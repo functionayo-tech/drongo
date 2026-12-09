@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
 import type { BootstrapResponse, DiscoveredModels } from '@drongo/protocol';
 import App from './App';
+import { buildRunTrace, mergeRunSnapshot } from './runTrace';
 
 function createBootstrapFixture(): BootstrapResponse {
   return {
@@ -486,7 +487,210 @@ test('App displays live thinking, tool calls, and errors inside the main chat th
   assert.ok(thread, 'Expected main chat thread');
   const text = thread.textContent ?? '';
   assert.match(text, /Checking auth routes and form validation/);
-  assert.match(text, /Bash · npm test/);
+  assert.match(text, /Bash/);
+  assert.match(text, /npm test/);
   assert.match(text, /TypeScript error in LoginForm\.tsx/);
   assert.doesNotMatch(text, /OLD_ROUND_ERROR_SHOULD_NOT_APPEAR/);
+});
+
+test('buildRunTrace preserves thinking whitespace, deduplicates tools, isolates rework gates, and mergeRunSnapshot never rewinds SSE', () => {
+  const now = '2026-12-09T01:00:00.000Z';
+  const fixture = createBootstrapFixture();
+  const run = {
+    id: 'run-rework',
+    ticketId: 'ticket-rework',
+    title: 'Fix auth tests',
+    intent: 'Fix auth tests',
+    baseSha: 'abc123',
+    mandate: {
+      hash: 'hash-rw',
+      goal: 'Fix auth tests',
+      allowedPaths: ['**/*'],
+      forbiddenPaths: [],
+      criteria: [],
+      gateIds: ['unit-tests'],
+      maxReworkRounds: 2,
+    },
+    state: 'succeeded' as const,
+    reworkRound: 1,
+    leaseEpoch: 2,
+    version: 5,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const snap = {
+    run,
+    messages: [
+      { id: 'm1', runId: run.id, role: 'user' as const, content: 'Fix auth tests', createdAt: now },
+      { id: 'm2', runId: run.id, role: 'commander' as const, content: 'All auth tests now pass.', createdAt: now },
+    ],
+    steps: [
+      { id: 's-plan', runId: run.id, logicalKey: 'plan', title: 'commander', description: 'plan', revision: 1, kind: 'plan' as const, deps: [], role: 'commander' as const, assignedProfileName: 'claude', state: 'succeeded' as const, startedAt: now, finishedAt: now },
+      { id: 's-work-1', runId: run.id, logicalKey: 'work', title: 'worker', description: 'w1', revision: 1, kind: 'work' as const, deps: ['s-plan'], role: 'worker' as const, assignedProfileName: 'codex', state: 'succeeded' as const, startedAt: now, finishedAt: now },
+      { id: 's-gate-1', runId: run.id, logicalKey: 'gate', title: 'Host acceptance gates', description: 'unit-tests', revision: 1, kind: 'gate' as const, deps: ['s-work-1'], role: 'verifier' as const, state: 'failed' as const, startedAt: now, finishedAt: now },
+      { id: 's-verify-1', runId: run.id, logicalKey: 'verify', title: 'verifier', description: 'v1', revision: 1, kind: 'verify' as const, deps: ['s-gate-1'], role: 'verifier' as const, assignedProfileName: 'claude', state: 'succeeded' as const, startedAt: now, finishedAt: now },
+      { id: 's-work-2', runId: run.id, logicalKey: 'work', title: 'worker', description: 'w2', revision: 2, kind: 'work' as const, deps: ['s-verify-1'], role: 'worker' as const, assignedProfileName: 'codex', state: 'succeeded' as const, startedAt: now, finishedAt: now },
+      { id: 's-gate-2', runId: run.id, logicalKey: 'gate', title: 'Host acceptance gates', description: 'unit-tests', revision: 2, kind: 'gate' as const, deps: ['s-work-2'], role: 'verifier' as const, state: 'succeeded' as const, startedAt: now, finishedAt: now },
+      { id: 's-verify-2', runId: run.id, logicalKey: 'verify', title: 'verifier', description: 'v2', revision: 2, kind: 'verify' as const, deps: ['s-gate-2'], role: 'verifier' as const, assignedProfileName: 'claude', state: 'succeeded' as const, startedAt: now, finishedAt: now },
+    ],
+    attempts: [],
+    verdicts: [
+      { id: 'v1', runId: run.id, stepId: 's-verify-1', attemptId: 'a1', reviewerProfileId: 'claude', candidateSha: 'sha1', baseSha: 'abc123', mandateHash: 'hash-rw', decision: 'REJECT' as const, summary: 'unit-tests failed', findings: [], gateResults: [{ gateId: 'unit-tests', command: 'npm test', exitCode: 1, passed: false, durationMs: 320, outputSnippet: 'Assertion failed' }], createdAt: now },
+      { id: 'v2', runId: run.id, stepId: 's-verify-2', attemptId: 'a2', reviewerProfileId: 'claude', candidateSha: 'sha2', baseSha: 'abc123', mandateHash: 'hash-rw', decision: 'PASS' as const, summary: 'all green', findings: [], gateResults: [{ gateId: 'unit-tests', command: 'npm test', exitCode: 0, passed: true, durationMs: 280, outputSnippet: 'ok' }], createdAt: now },
+    ],
+    history: { steps: [], attempts: [], verdicts: [] },
+    usageRecords: [],
+    events: [
+      { v: 1 as const, seq: 1, runId: run.id, stepId: 's-work-1', source: 'agent_reported' as const, kind: 'thinking.delta' as const, observedAt: now, payload: { summary: 'Checking ' } },
+      { v: 1 as const, seq: 2, runId: run.id, stepId: 's-work-1', source: 'agent_reported' as const, kind: 'thinking.delta' as const, observedAt: now, payload: { summary: 'the tests' } },
+      { v: 1 as const, seq: 3, runId: run.id, stepId: 's-work-1', source: 'agent_reported' as const, kind: 'tool.started' as const, observedAt: now, payload: { detail: { id: 'call-1', name: 'Bash', input: { command: 'npm test' } } } },
+      { v: 1 as const, seq: 4, runId: run.id, stepId: 's-work-1', source: 'agent_reported' as const, kind: 'tool.finished' as const, observedAt: now, payload: { detail: { id: 'call-1', name: 'Bash' } } },
+      { v: 1 as const, seq: 5, runId: run.id, stepId: 's-gate-1', source: 'host_observed' as const, kind: 'gate.finished' as const, observedAt: now, payload: { gateId: 'unit-tests', passed: false, durationMs: 320, outputSnippet: 'Assertion failed' } },
+      { v: 1 as const, seq: 6, runId: run.id, stepId: 's-gate-2', source: 'host_observed' as const, kind: 'gate.finished' as const, observedAt: now, payload: { gateId: 'unit-tests', passed: true, durationMs: 280 } },
+    ],
+  };
+
+  const model = buildRunTrace(snap);
+  const w1 = model.traceById.get('s-work-1')!;
+  const thoughtEntry = w1.entries.find((e) => e.kind === 'thought');
+  assert.equal(thoughtEntry?.kind === 'thought' ? thoughtEntry.text : '', 'Checking the tests');
+  const toolEntries = w1.entries.filter((e) => e.kind === 'tool');
+  assert.equal(toolEntries.length, 1, 'tool.started + tool.finished must deduplicate into one row');
+  assert.equal(toolEntries[0].kind === 'tool' ? toolEntries[0].status : '', 'done');
+
+  assert.equal(model.rounds.length, 2, 'Expected two distinct execution rounds');
+  assert.equal(model.rounds[0].gate[0].gates[0].passed, false, 'Round 1 gate must stay failed');
+  assert.equal(model.rounds[1].gate[0].gates[0].passed, true, 'Round 2 gate must stay passed');
+
+  // mergeRunSnapshot must preserve newer SSE delta when an equal-version snapshot arrives without it.
+  const withSse = {
+    ...snap,
+    events: [
+      ...snap.events,
+      { v: 1 as const, seq: 7, runId: run.id, stepId: 's-work-2', source: 'agent_reported' as const, kind: 'thinking.delta' as const, observedAt: now, payload: { summary: 'Live SSE thought' } },
+    ],
+  };
+  const merged = mergeRunSnapshot(withSse, snap);
+  assert.equal(merged.events.length, 7);
+  assert.equal(merged.events[6].seq, 7);
+  void fixture;
+});
+
+test('App synchronizes WorkflowGraph and LiveProcessCard bidirectionally and orders process before final reply', async (t) => {
+  const dom = installDomGlobals();
+  const originalFetch = globalThis.fetch;
+  const uncaughtErrors: unknown[] = [];
+
+  const now = '2026-12-09T01:05:00.000Z';
+  const fixture = createBootstrapFixture();
+  const run = {
+    id: 'run-sync',
+    ticketId: 'ticket-sync',
+    title: 'Sync graph and thinking',
+    intent: 'Sync graph and thinking',
+    baseSha: 'abc123',
+    mandate: {
+      hash: 'hash-sync',
+      goal: 'Sync graph and thinking',
+      allowedPaths: ['**/*'],
+      forbiddenPaths: [],
+      criteria: [],
+      gateIds: ['unit-tests'],
+      maxReworkRounds: 2,
+    },
+    state: 'succeeded' as const,
+    reworkRound: 1,
+    leaseEpoch: 2,
+    version: 6,
+    createdAt: now,
+    updatedAt: now,
+  };
+  fixture.runs = [run];
+  fixture.activeRun = {
+    run,
+    messages: [
+      { id: 'm1', runId: run.id, role: 'user', content: 'Fix auth tests', createdAt: now },
+      { id: 'm2', runId: run.id, role: 'commander', content: 'FINAL_DELIVERY_ANSWER', createdAt: now },
+    ],
+    steps: [
+      { id: 's-plan', runId: run.id, logicalKey: 'plan', title: 'commander', description: 'plan', revision: 1, kind: 'plan', deps: [], role: 'commander', assignedProfileName: 'claude', state: 'succeeded', startedAt: now, finishedAt: now },
+      { id: 's-work-1', runId: run.id, logicalKey: 'work', title: 'worker', description: 'w1', revision: 1, kind: 'work', deps: ['s-plan'], role: 'worker', assignedProfileName: 'codex', state: 'succeeded', startedAt: now, finishedAt: now },
+      { id: 's-gate-1', runId: run.id, logicalKey: 'gate', title: 'Host acceptance gates', description: 'unit-tests', revision: 1, kind: 'gate', deps: ['s-work-1'], role: 'verifier', state: 'failed', startedAt: now, finishedAt: now },
+      { id: 's-work-2', runId: run.id, logicalKey: 'work', title: 'worker', description: 'w2', revision: 2, kind: 'work', deps: ['s-gate-1'], role: 'worker', assignedProfileName: 'codex', state: 'succeeded', startedAt: now, finishedAt: now },
+      { id: 's-gate-2', runId: run.id, logicalKey: 'gate', title: 'Host acceptance gates', description: 'unit-tests', revision: 2, kind: 'gate', deps: ['s-work-2'], role: 'verifier', state: 'succeeded', startedAt: now, finishedAt: now },
+    ],
+    attempts: [],
+    verdicts: [],
+    history: { steps: [], attempts: [], verdicts: [] },
+    usageRecords: [],
+    events: [
+      { v: 1, seq: 1, runId: run.id, stepId: 's-gate-1', source: 'host_observed', kind: 'gate.finished', observedAt: now, payload: { gateId: 'unit-tests', passed: false, durationMs: 300, outputSnippet: 'ROUND_1_GATE_FAILURE' } },
+      { v: 1, seq: 2, runId: run.id, stepId: 's-gate-2', source: 'host_observed', kind: 'gate.finished', observedAt: now, payload: { gateId: 'unit-tests', passed: true, durationMs: 250 } },
+    ],
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === '/api/bootstrap') {
+      return new Response(JSON.stringify(fixture), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.startsWith('/api/runs/')) {
+      return new Response(JSON.stringify(fixture.activeRun), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  let root: Root | undefined;
+
+  t.after(async () => {
+    if (root) {
+      await act(async () => {
+        root!.unmount();
+      });
+    }
+    globalThis.fetch = originalFetch;
+    dom.cleanup();
+  });
+
+  await act(async () => {
+    root = createRoot(container, {
+      onUncaughtError(error) { uncaughtErrors.push(error); },
+      onCaughtError(error) { uncaughtErrors.push(error); },
+    });
+    root.render(React.createElement(App));
+  });
+  await flush();
+
+  assert.deepEqual(uncaughtErrors, []);
+  const threadHtml = container.querySelector('.thread-inner')?.innerHTML ?? '';
+  const userIdx = threadHtml.indexOf('Fix auth tests');
+  const processIdx = threadHtml.indexOf('data-testid="live-process-card"');
+  const finalIdx = threadHtml.indexOf('FINAL_DELIVERY_ANSWER');
+  assert.ok(userIdx >= 0 && processIdx > userIdx && finalIdx > processIdx, 'LiveProcessCard must sit after user prompt and before final reply');
+
+  // Round 1 gate node stays fail (red), Round 2 gate node stays pass (green)
+  const gate1Node = container.querySelector('[data-flow-step-id="s-gate-1"]') as HTMLButtonElement | null;
+  const gate2Node = container.querySelector('[data-flow-step-id="s-gate-2"]') as HTMLButtonElement | null;
+  assert.ok(gate1Node && gate2Node, 'Both Round 1 and Round 2 gate nodes must exist in WorkflowGraph');
+  assert.ok(gate1Node.className.includes('state-fail'), 'Round 1 gate node must stay failed');
+  assert.ok(gate2Node.className.includes('state-pass'), 'Round 2 gate node must stay passed');
+
+  // Clicking Round 1 gate node in WorkflowGraph highlights & expands s-gate-1 in LiveProcessCard
+  await act(async () => {
+    gate1Node.click();
+  });
+  await flush();
+  const gate1StepRow = container.querySelector('[data-step-id="s-gate-1"]');
+  assert.ok(gate1StepRow?.className.includes('is-selected'), 'Clicking Flow node must highlight matching step in LiveProcessCard');
+  assert.match(gate1StepRow?.textContent ?? '', /ROUND_1_GATE_FAILURE/);
+
+  // Clicking Round 2 gate node switches selection to s-gate-2
+  await act(async () => {
+    gate2Node.click();
+  });
+  await flush();
+  const gate2StepRow = container.querySelector('[data-step-id="s-gate-2"]');
+  assert.ok(gate2StepRow?.className.includes('is-selected'), 'Clicking Round 2 Flow node must highlight s-gate-2');
 });

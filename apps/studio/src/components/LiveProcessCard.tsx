@@ -1,276 +1,327 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import type { AgentEvent, RunDetailSnapshot, Step } from '@drongo/protocol';
+import React, { useEffect, useRef, useState } from 'react';
+import type { Step, StepKind } from '@drongo/protocol';
 import {
   AlertCircle,
   Brain,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Loader2,
+  PauseCircle,
+  RotateCcw,
   ShieldCheck,
   Terminal,
+  Workflow,
   Wrench,
   XCircle,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
+import {
+  formatDuration,
+  isReadableStreamPreview,
+  type RunTraceViewModel,
+  type StepTraceModel,
+} from '../runTrace';
 
 interface LiveProcessCardProps {
-  activeRun: RunDetailSnapshot;
-  onSelectStep?: (stepId: string) => void;
+  runId: string;
+  runState: string;
+  model: RunTraceViewModel;
+  selectedStepId?: string;
+  selectionNonce?: number;
+  onSelectStep: (stepId: string, opts?: { openInspector?: boolean; fromGraph?: boolean }) => void;
   t: (key: MessageKey, vars?: Record<string, string | number>) => string;
 }
 
-const ACTIVE_STATES = new Set(['queued', 'planning', 'executing', 'verifying', 'integrating']);
-
-function asObj(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function asStr(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
-}
-
-function summarizeToolEvent(event: AgentEvent): string {
-  const payload = asObj(event.payload);
-  const detail = asObj(payload.detail);
-  const input = asObj(detail.input ?? detail.args ?? detail.arguments ?? asObj(detail.state).input);
-  const name =
-    asStr(detail.name) ??
-    asStr(detail.tool) ??
-    asStr(detail.toolName) ??
-    asStr(detail.tool_name) ??
-    asStr(detail.type) ??
-    asStr(payload.summary) ??
-    'tool';
-  const arg =
-    asStr(input.command) ??
-    asStr(detail.command) ??
-    asStr(input.file_path) ??
-    asStr(input.path) ??
-    asStr(detail.path) ??
-    asStr(input.pattern) ??
-    asStr(input.query) ??
-    asStr(input.url);
-  if (arg) {
-    const cleanArg = arg.replace(/\s+/g, ' ').slice(0, 96);
-    return `${name} · ${cleanArg}`;
+export function stageLabel(kind: StepKind, t: LiveProcessCardProps['t']): string {
+  switch (kind) {
+    case 'plan':
+      return t('stagePlan');
+    case 'work':
+      return t('stageWork');
+    case 'gate':
+      return t('stageGate');
+    case 'verify':
+      return t('stageVerify');
+    case 'integrate':
+      return t('stageDeliver');
   }
-  return name;
 }
 
-function extractErrorText(event: AgentEvent): string {
-  const payload = asObj(event.payload);
-  const text =
-    asStr(payload.summary) ??
-    asStr(payload.error) ??
-    asStr(payload.message) ??
-    asStr(payload.reason);
-  if (!text) return 'Execution error';
-  return text.split(/\r?\n/).slice(0, 3).join(' ').slice(0, 260);
+export function stepStateLabel(state: Step['state'], t: LiveProcessCardProps['t']): string {
+  switch (state) {
+    case 'succeeded':
+      return t('statusSucceeded');
+    case 'running':
+      return t('statusRunning');
+    case 'failed':
+      return t('statusFailed');
+    case 'retry_wait':
+      return t('statusRetry');
+    case 'blocked':
+      return t('statusBlocked');
+    case 'ready':
+      return t('statusReady');
+    case 'cancelled':
+      return t('statusCancelled');
+    case 'held':
+      return t('statusHeld');
+    default:
+      return state;
+  }
 }
 
-interface StepTrace {
-  step: Step;
-  thinking: string;
-  streamingText: string;
-  tools: { seq: number; kind: 'tool.started' | 'tool.finished'; label: string }[];
-  errors: { seq: number; text: string }[];
-  gates: { seq: number; gateId: string; passed: boolean; durationMs?: number; snippet?: string }[];
-  verdicts: { seq: number; decision: string; summary: string }[];
+export function StepStatusIcon({ state, size = 13 }: { state: Step['state']; size?: number }) {
+  switch (state) {
+    case 'running':
+      return <Loader2 size={size} className="spin" color="var(--indigo)" />;
+    case 'succeeded':
+      return <CheckCircle2 size={size} color="var(--emerald)" />;
+    case 'failed':
+      return <XCircle size={size} color="var(--rose)" />;
+    case 'retry_wait':
+      return <RotateCcw size={size} color="var(--amber)" />;
+    case 'held':
+      return <PauseCircle size={size} color="var(--amber)" />;
+    case 'cancelled':
+      return <XCircle size={size} color="var(--ink-muted)" />;
+    default:
+      return <Clock size={size} color="var(--ink-muted)" />;
+  }
 }
+
+function ThoughtDisclosure({
+  text,
+  defaultOpen,
+  t,
+}: {
+  text: string;
+  defaultOpen: boolean;
+  t: LiveProcessCardProps['t'];
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const cleaned = text.replace(/^\n+|\n+$/g, '');
+  if (!cleaned) return null;
+  const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim())?.trim() ?? '';
+  const preview = firstLine.length > 88 ? `${firstLine.slice(0, 88)}…` : firstLine;
+
+  return (
+    <div className={`process-thought ${open ? 'open' : ''}`}>
+      <button
+        type="button"
+        className="process-thought-toggle"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <Brain size={11} style={{ flexShrink: 0, color: 'var(--violet)' }} />
+        <span className="process-thought-label">{t('thinkingLabel')}</span>
+        {!open && <span className="process-thought-preview">{preview}</span>}
+        <span style={{ marginLeft: 'auto', display: 'inline-flex', opacity: 0.7 }}>
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+      </button>
+      {open && <div className="process-thinking-text">{cleaned}</div>}
+    </div>
+  );
+}
+
+export const StepTraceEntries: React.FC<{
+  trace: StepTraceModel;
+  t: LiveProcessCardProps['t'];
+  compact?: boolean;
+}> = ({ trace, t, compact = false }) => {
+  const stepActive = trace.step.state === 'running';
+  const lastThoughtIdx = (() => {
+    for (let i = trace.entries.length - 1; i >= 0; i--) {
+      if (trace.entries[i].kind === 'thought') return i;
+    }
+    return -1;
+  })();
+
+  const hasContent =
+    trace.entries.length > 0 ||
+    (stepActive && isReadableStreamPreview(trace.streamingText));
+
+  if (!hasContent) {
+    return compact ? (
+      <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{t('noStepActivity')}</div>
+    ) : null;
+  }
+
+  return (
+    <div className="process-timeline">
+      {trace.entries.map((entry, idx) => {
+        if (entry.kind === 'thought') {
+          const isLatestActiveThought = stepActive && idx === lastThoughtIdx;
+          return (
+            <ThoughtDisclosure
+              key={entry.id}
+              text={entry.text}
+              defaultOpen={isLatestActiveThought || (!compact && idx === lastThoughtIdx && trace.entries.length <= 4)}
+              t={t}
+            />
+          );
+        }
+        if (entry.kind === 'tool') {
+          return (
+            <div key={entry.id} className={`process-tool-row ${entry.status}`}>
+              {entry.status === 'running' ? (
+                <Loader2 size={11} className="spin" color="var(--indigo)" style={{ flexShrink: 0 }} />
+              ) : (
+                <Check size={11} color="var(--emerald)" style={{ flexShrink: 0 }} />
+              )}
+              <span className="process-tool-name mono">{entry.name}</span>
+              {entry.target && (
+                <span className="process-tool-target mono" title={entry.target}>
+                  {entry.target}
+                </span>
+              )}
+            </div>
+          );
+        }
+        if (entry.kind === 'gate') {
+          return (
+            <div key={entry.id} className={`process-gate-line ${entry.passed ? 'pass' : 'fail'}`}>
+              <Terminal size={11} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <span className="mono" style={{ fontWeight: 550 }}>
+                  {entry.gateId} · {entry.passed ? 'PASS' : 'FAIL'}
+                  {entry.durationMs !== undefined ? ` (${entry.durationMs}ms)` : ''}
+                </span>
+                {entry.snippet && <div className="process-gate-err mono">{entry.snippet}</div>}
+              </div>
+            </div>
+          );
+        }
+        if (entry.kind === 'verdict') {
+          return (
+            <div
+              key={entry.id}
+              className={`process-verdict-line ${entry.decision === 'PASS' ? 'pass' : 'fail'}`}
+            >
+              <ShieldCheck size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div style={{ minWidth: 0 }}>
+                <strong>{entry.decision}</strong>
+                {entry.summary ? ` — ${entry.summary}` : ''}
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div key={entry.id} className="process-error-line">
+            <AlertCircle size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span className="mono">{entry.text}</span>
+          </div>
+        );
+      })}
+
+      {stepActive && isReadableStreamPreview(trace.streamingText) && (
+        <div className="process-stream-preview">
+          {trace.streamingText.trim().slice(-420)}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
-  activeRun,
+  runId,
+  runState,
+  model,
+  selectedStepId,
+  selectionNonce = 0,
   onSelectStep,
   t,
 }) => {
-  const isRunning = ACTIVE_STATES.has(activeRun.run.state);
+  const { isRunning, hasIssues, traces, looseGates, looseErrors, totalTools, headline } = model;
 
-  const { traces, looseErrors, totalTools, hasIssues } = useMemo(() => {
-    const stepMap = new Map<string, StepTrace>();
-    for (const step of activeRun.steps) {
-      stepMap.set(step.id, {
-        step,
-        thinking: '',
-        streamingText: '',
-        tools: [],
-        errors: [],
-        gates: [],
-        verdicts: [],
-      });
-    }
-
-    const currentStepIds = new Set(activeRun.steps.map((s) => s.id));
-    const currentAttemptEpochs = activeRun.attempts.map((a) => a.leaseEpoch);
-    const minEpoch = currentAttemptEpochs.length
-      ? Math.min(...currentAttemptEpochs)
-      : (activeRun.steps[0]?.sessionStartEpoch ?? activeRun.run.leaseEpoch);
-
-    // Find the start boundary of the current round so stale run-level errors from earlier
-    // retried/edited rounds (including legacy events lacking epoch) never leak into this round.
-    let roundStartSeq = 0;
-    for (const ev of activeRun.events) {
-      if (
-        ev.kind === 'state.changed' &&
-        (ev.payload.state === 'planning' || ev.payload.state === 'queued')
-      ) {
-        roundStartSeq = ev.seq;
-      }
-    }
-    const firstStepSeq = activeRun.events.find((ev) => ev.stepId && currentStepIds.has(ev.stepId))?.seq;
-    if (firstStepSeq !== undefined && firstStepSeq < roundStartSeq) {
-      roundStartSeq = firstStepSeq;
-    }
-
-    const scopedEvents = activeRun.events.filter((ev) => {
-      if (ev.stepId) return currentStepIds.has(ev.stepId);
-      if (ev.seq < roundStartSeq) return false;
-      if (ev.epoch !== undefined) return ev.epoch >= minEpoch;
-      return true;
-    });
-
-    const loose: { seq: number; text: string }[] = [];
-    let toolsCount = 0;
-    let issues = activeRun.run.state === 'failed';
-
-    for (const ev of scopedEvents) {
-      const trace = ev.stepId ? stepMap.get(ev.stepId) : undefined;
-      if (ev.kind === 'thinking.delta') {
-        const chunk = asStr(ev.payload.summary);
-        if (trace && chunk) {
-          trace.thinking = (trace.thinking + (trace.thinking && !trace.thinking.endsWith('\n') ? '' : '') + chunk).slice(-2400);
-        }
-      } else if (ev.kind === 'message.delta') {
-        const chunk = typeof ev.payload.summary === 'string' ? ev.payload.summary : '';
-        if (trace && chunk) {
-          trace.streamingText = (trace.streamingText + chunk).slice(-1200);
-        }
-      } else if (ev.kind === 'tool.started' || ev.kind === 'tool.finished') {
-        if (ev.kind === 'tool.started') toolsCount++;
-        if (trace) {
-          trace.tools.push({
-            seq: ev.seq,
-            kind: ev.kind,
-            label: summarizeToolEvent(ev),
-          });
-        }
-      } else if (ev.kind === 'gate.finished') {
-        const passed = Boolean(ev.payload.passed);
-        if (!passed) issues = true;
-        if (trace) {
-          trace.gates.push({
-            seq: ev.seq,
-            gateId: asStr(ev.payload.gateId) ?? 'gate',
-            passed,
-            durationMs: typeof ev.payload.durationMs === 'number' ? ev.payload.durationMs : undefined,
-            snippet: !passed ? asStr(ev.payload.outputSnippet)?.slice(0, 180) : undefined,
-          });
-        }
-      } else if (ev.kind === 'verdict.recorded') {
-        const decision = asStr(ev.payload.decision) ?? 'UNKNOWN';
-        if (decision === 'REJECT') issues = true;
-        if (trace) {
-          trace.verdicts.push({
-            seq: ev.seq,
-            decision,
-            summary: asStr(ev.payload.summary) ?? '',
-          });
-        }
-      } else if (ev.kind === 'error') {
-        issues = true;
-        const text = extractErrorText(ev);
-        if (trace) {
-          if (!trace.errors.some((e) => e.text === text)) {
-            trace.errors.push({ seq: ev.seq, text });
-          }
-        } else if (!loose.some((e) => e.text === text)) {
-          loose.push({ seq: ev.seq, text });
-        }
-      } else if (
-        ev.kind === 'state.changed' &&
-        asStr(ev.payload.state) === 'failed' &&
-        activeRun.run.state === 'failed'
-      ) {
-        const reason = asStr(ev.payload.error) ?? asStr(ev.payload.reason);
-        if (reason && !loose.some((e) => e.text === reason)) {
-          issues = true;
-          loose.push({ seq: ev.seq, text: reason.slice(0, 260) });
-        }
-      }
-    }
-
-    // Include failed attempt summaries if no error event was recorded yet (e.g. older runs).
-    for (const att of activeRun.attempts) {
-      if (att.outcome === 'failed' && att.summary?.trim()) {
-        issues = true;
-        const trace = stepMap.get(att.stepId);
-        const text = att.summary.trim().split(/\r?\n/).slice(0, 2).join(' ').slice(0, 260);
-        if (trace && !trace.errors.some((e) => e.text === text)) {
-          trace.errors.push({ seq: Number.MAX_SAFE_INTEGER, text });
-        }
-      }
-    }
-
-    return {
-      traces: [...stepMap.values()],
-      looseErrors: loose,
-      totalTools: toolsCount,
-      hasIssues: issues,
-    };
-  }, [activeRun]);
-
-  const shouldDefaultOpen = isRunning || hasIssues;
-  const [manualToggle, setManualToggle] = useState<boolean | null>(null);
+  const shouldDefaultOpen = isRunning || hasIssues || runState === 'awaiting_approval';
+  const [manualCardOpen, setManualCardOpen] = useState<boolean | null>(null);
+  const [stepOpenMap, setStepOpenMap] = useState<Record<string, boolean>>({});
+  const stepRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
-    setManualToggle(null);
-  }, [activeRun.run.id]);
+    setManualCardOpen(null);
+    setStepOpenMap({});
+  }, [runId]);
 
-  const expanded = manualToggle ?? shouldDefaultOpen;
+  // When a step is explicitly selected from the Workflow Graph, reveal & scroll to it cleanly.
+  useEffect(() => {
+    if (!selectionNonce || !selectedStepId) return;
+    setManualCardOpen(true);
+    setStepOpenMap((prev) => ({ ...prev, [selectedStepId]: true }));
+    const el = stepRefs.current[selectedStepId];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [selectionNonce, selectedStepId]);
 
-  if (traces.length === 0 && looseErrors.length === 0 && !isRunning) {
+  const cardExpanded = manualCardOpen ?? shouldDefaultOpen;
+
+  if (
+    traces.length === 0 &&
+    looseGates.length === 0 &&
+    looseErrors.length === 0 &&
+    !isRunning
+  ) {
     return null;
   }
 
-  const runningStep = [...traces].reverse().find((tr) => tr.step.state === 'running')?.step;
-  const headerStatus = isRunning
-    ? runningStep
-      ? t('processWorkingStep', {
-          role: runningStep.role,
-          agent: runningStep.assignedProfileName ?? runningStep.assignedAdapter ?? runningStep.role,
-        })
-      : t('processWorking')
+  // Build crisp 1-line summary headline.
+  let headerText = isRunning
+    ? t('processWorking')
     : hasIssues
       ? t('processWithIssues')
       : t('processCompleted');
 
+  if (headline.stage) {
+    const stName = stageLabel(headline.stage, t);
+    if (headline.failedGates && headline.totalGates) {
+      headerText = `${stName} · ${t('gateSummaryFailed', {
+        failed: headline.failedGates,
+        total: headline.totalGates,
+        name: headline.firstFailedGate ?? 'check',
+      })}`;
+    } else if (isRunning) {
+      const parts = [stName];
+      if (headline.agent && headline.stage !== 'gate') parts.push(headline.agent);
+      if (headline.detail) parts.push(headline.detail);
+      headerText = parts.join(' · ');
+    } else if (hasIssues && headline.detail) {
+      headerText = `${stName} · ${headline.detail}`;
+    }
+  }
+
   return (
-    <div className={`process-card ${isRunning ? 'is-running' : hasIssues ? 'has-issue' : ''}`}>
+    <div
+      className={`process-card ${isRunning ? 'is-running' : hasIssues ? 'has-issue' : ''}`}
+      data-testid="live-process-card"
+    >
       <button
         type="button"
         className="process-header"
-        onClick={() => setManualToggle(!expanded)}
-        aria-expanded={expanded}
+        onClick={() => setManualCardOpen(!cardExpanded)}
+        aria-expanded={cardExpanded}
       >
         <div className="process-header-left">
           {isRunning ? (
-            <Loader2 size={14} className="spin" color="var(--indigo)" />
+            <Loader2 size={14} className="spin" color="var(--indigo)" style={{ flexShrink: 0 }} />
           ) : hasIssues ? (
-            <AlertCircle size={14} color="var(--rose)" />
+            <AlertCircle size={14} color="var(--rose)" style={{ flexShrink: 0 }} />
           ) : (
-            <CheckCircle2 size={14} color="var(--emerald)" />
+            <CheckCircle2 size={14} color="var(--emerald)" style={{ flexShrink: 0 }} />
           )}
-          <span className="process-title">{headerStatus}</span>
+          <span className="process-title">{headerText}</span>
           <span className="mono process-meta">
             {t('processSummary', { steps: traces.length, tools: totalTools })}
           </span>
         </div>
-        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        {cardExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
 
-      {expanded && (
+      {cardExpanded && (
         <div className="process-body">
           {traces.length === 0 && isRunning && (
             <div className="process-step-row">
@@ -281,129 +332,120 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
 
           {traces.map((tr) => {
             const { step } = tr;
-            const stepActive = step.state === 'running';
-            const stepFailed = step.state === 'failed';
-            const recentTools = tr.tools.slice(-6);
+            const isSelected = step.id === selectedStepId;
+            const defaultStepOpen =
+              step.state === 'running' ||
+              step.state === 'failed' ||
+              tr.hasIssue ||
+              (isSelected && selectionNonce > 0);
+            const stepOpen = stepOpenMap[step.id] ?? defaultStepOpen;
+            const dur = formatDuration(tr.durationMs);
+            const agentLabel =
+              step.kind === 'gate'
+                ? step.description || t('stageGate')
+                : step.assignedProfileName ?? step.assignedAdapter ?? step.role;
+            const badgeCls =
+              step.state === 'succeeded'
+                ? 'pass'
+                : step.state === 'failed'
+                  ? 'fail'
+                  : step.state === 'running'
+                    ? 'info'
+                    : step.state === 'retry_wait'
+                      ? 'warning'
+                      : '';
+
             return (
-              <div key={step.id} className="process-step">
-                <button
-                  type="button"
-                  className="process-step-head"
-                  onClick={() => onSelectStep?.(step.id)}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    {stepActive ? (
-                      <Loader2 size={12} className="spin" color="var(--indigo)" />
-                    ) : stepFailed ? (
-                      <XCircle size={12} color="var(--rose)" />
-                    ) : (
-                      <CheckCircle2 size={12} color="var(--emerald)" />
-                    )}
-                    <span style={{ fontWeight: 600, fontSize: 12 }}>
-                      {step.kind === 'plan'
-                        ? t('stagePlan')
-                        : step.kind === 'work'
-                          ? t('stageWork')
-                          : step.kind === 'gate'
-                            ? t('stageGate')
-                            : t('stageVerify')}
+              <div
+                key={step.id}
+                ref={(node) => {
+                  stepRefs.current[step.id] = node;
+                }}
+                className={`process-step ${isSelected ? 'is-selected' : ''} ${step.state === 'failed' || tr.hasIssue ? 'is-failed' : ''}`}
+                data-step-id={step.id}
+              >
+                <div className="process-step-bar">
+                  <button
+                    type="button"
+                    className="process-step-head"
+                    onClick={() => {
+                      const nextOpen = !stepOpen;
+                      setStepOpenMap((prev) => ({ ...prev, [step.id]: nextOpen }));
+                      onSelectStep(step.id);
+                    }}
+                    aria-expanded={stepOpen}
+                  >
+                    <span className="process-step-lead">
+                      <span className="process-step-caret">
+                        {stepOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      </span>
+                      <StepStatusIcon state={step.state} size={13} />
+                      <span className="process-step-stage">{stageLabel(step.kind, t)}</span>
+                      {step.revision > 1 && (
+                        <span className="process-step-rev mono">v{step.revision}</span>
+                      )}
+                      <span className="mono process-step-agent">{agentLabel}</span>
                     </span>
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                      {step.assignedProfileName ?? step.assignedAdapter ?? step.role}
-                      {step.assignedModel && step.assignedModel !== 'default' ? ` · ${step.assignedModel}` : ''}
-                      {step.revision > 1 ? ` · v${step.revision}` : ''}
+
+                    <span className="process-step-tail">
+                      {tr.toolCount > 0 && (
+                        <span className="process-mini-chip mono">
+                          <Wrench size={10} /> {tr.toolCount}
+                        </span>
+                      )}
+                      {tr.gates.length > 0 && (
+                        <span
+                          className={`process-mini-chip mono ${
+                            tr.gates.some((g) => !g.passed) ? 'fail' : 'pass'
+                          }`}
+                        >
+                          {tr.gates.filter((g) => g.passed).length}/{tr.gates.length}
+                        </span>
+                      )}
+                      {dur && <span className="process-mini-chip mono">{dur}</span>}
+                      <span className={`badge ${badgeCls}`}>{stepStateLabel(step.state, t)}</span>
                     </span>
-                  </span>
-                  <span className={`badge ${step.state === 'succeeded' ? 'pass' : step.state === 'failed' ? 'fail' : stepActive ? 'info' : ''}`}>
-                    {step.state}
-                  </span>
-                </button>
+                  </button>
 
-                {/* Thinking / Reasoning stream */}
-                {tr.thinking && (
-                  <div className="process-thinking">
-                    <div className="process-thinking-label">
-                      <Brain size={11} /> {t('thinkingLabel')}
-                    </div>
-                    <div className="process-thinking-text">{tr.thinking}</div>
-                  </div>
-                )}
+                  <button
+                    type="button"
+                    className="icon-btn process-locate-btn"
+                    title={t('inspectInFlow')}
+                    aria-label={t('inspectInFlow')}
+                    onClick={() => onSelectStep(step.id, { openInspector: true })}
+                  >
+                    <Workflow size={12} />
+                  </button>
+                </div>
 
-                {/* Tool activity */}
-                {recentTools.length > 0 && (
-                  <div className="process-tools">
-                    {tr.tools.length > recentTools.length && (
-                      <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
-                        +{tr.tools.length - recentTools.length} {t('moreToolEvents')}
-                      </div>
-                    )}
-                    {recentTools.map((tool) => (
-                      <div key={tool.seq} className="process-tool-line mono">
-                        <Wrench size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
-                        <span>{tool.label}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Live streaming text preview while step is active */}
-                {stepActive && tr.streamingText && (
-                  <div className="process-stream-preview">
-                    {tr.streamingText.slice(-360)}
-                  </div>
-                )}
-
-                {/* Host Gate results */}
-                {tr.gates.length > 0 && (
-                  <div className="process-gates">
-                    {tr.gates.map((g) => (
-                      <div key={g.seq} className={`process-gate-line ${g.passed ? 'pass' : 'fail'}`}>
-                        <Terminal size={11} style={{ flexShrink: 0 }} />
-                        <span className="mono">
-                          {g.gateId} {g.passed ? 'PASS' : 'FAIL'}
-                          {g.durationMs !== undefined ? ` (${g.durationMs}ms)` : ''}
-                        </span>
-                        {g.snippet && <span className="process-gate-err">{g.snippet}</span>}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Verifier verdicts */}
-                {tr.verdicts.length > 0 && (
-                  <div className="process-verdicts">
-                    {tr.verdicts.map((v) => (
-                      <div key={v.seq} className={`process-verdict-line ${v.decision === 'PASS' ? 'pass' : 'fail'}`}>
-                        <ShieldCheck size={11} style={{ flexShrink: 0 }} />
-                        <span>
-                          <strong>{v.decision}</strong>
-                          {v.summary ? ` — ${v.summary}` : ''}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Step errors */}
-                {tr.errors.length > 0 && (
-                  <div className="process-errors">
-                    {tr.errors.map((err) => (
-                      <div key={err.seq} className="process-error-line">
-                        <AlertCircle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
-                        <span className="mono">{err.text}</span>
-                      </div>
-                    ))}
+                {stepOpen && (
+                  <div className="process-step-content">
+                    <StepTraceEntries trace={tr} t={t} />
                   </div>
                 )}
               </div>
             );
           })}
 
+          {looseGates.length > 0 && (
+            <div className="process-gates">
+              {looseGates.map((g) => (
+                <div key={g.seq} className={`process-gate-line ${g.passed ? 'pass' : 'fail'}`}>
+                  <Terminal size={11} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span className="mono">
+                    {g.gateId} · {g.passed ? 'PASS' : 'FAIL'}
+                    {g.durationMs !== undefined ? ` (${g.durationMs}ms)` : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {looseErrors.length > 0 && (
             <div className="process-errors">
               {looseErrors.map((err) => (
                 <div key={err.seq} className="process-error-line">
-                  <AlertCircle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <AlertCircle size={12} style={{ flexShrink: 0, marginTop: 2 }} />
                   <span className="mono">{err.text}</span>
                 </div>
               ))}
