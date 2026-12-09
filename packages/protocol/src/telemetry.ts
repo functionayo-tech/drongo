@@ -58,6 +58,7 @@ export interface ProfileUsageBucket {
 
 export interface UsageSummary {
   totalSavedTokens?: number;
+  totalQuotaFailovers?: number;
   skippedLlmCalls?: number;
   totalRuns: number;
   totalInputTokens: number;

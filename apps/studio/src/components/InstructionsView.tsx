@@ -29,7 +29,7 @@ export const InstructionsView: React.FC<InstructionsViewProps> = ({
   t,
 }) => {
   const [selectedId, setSelectedId] = useState<string>(tree[0]?.id ?? '');
-  const [content, setContent] = useState('');
+  const [file, setFile] = useState<{ path: string; content: string } | null>(null);
   const [mode, setMode] = useState<'edit' | 'inspector'>('edit');
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -41,17 +41,19 @@ export const InstructionsView: React.FC<InstructionsViewProps> = ({
   const [manifest, setManifest] = useState<CompiledInstructionsManifest | null>(null);
 
   const selectedNode = tree.find((n) => n.id === selectedId) ?? tree[0];
+  const loaded = file && file.path === selectedNode?.path;
+  const nodeLabel = (node: InstructionTreeNode) => node.scope === 'project-memory' ? t('projectMemory') : node.label;
 
   useEffect(() => {
     if (!selectedNode) return;
     let active = true;
     void onLoadFile(selectedNode).then((text) => {
-      if (active) setContent(text);
+      if (active) setFile({ path: selectedNode.path, content: text });
     });
     return () => {
       active = false;
     };
-  }, [selectedNode?.id]);
+  }, [selectedNode?.id, selectedNode?.path]);
 
   useEffect(() => {
     if (mode !== 'inspector' || !previewProfileId) return;
@@ -64,13 +66,19 @@ export const InstructionsView: React.FC<InstructionsViewProps> = ({
     };
   }, [mode, previewProfileId, previewRole]);
 
+  useEffect(() => {
+    if (!savedNotice) return;
+    const timer = setTimeout(() => setSavedNotice(false), 1800);
+    return () => clearTimeout(timer);
+  }, [savedNotice]);
+
   const handleSave = async () => {
-    if (!selectedNode || selectedNode.readOnly) return;
+    if (!selectedNode || selectedNode.readOnly || !loaded) return;
     setSaving(true);
+    setSavedNotice(false);
     try {
-      await onSaveFile(selectedNode, content);
+      await onSaveFile(selectedNode, file.content);
       setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 1800);
     } finally {
       setSaving(false);
     }
@@ -93,7 +101,7 @@ export const InstructionsView: React.FC<InstructionsViewProps> = ({
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
               <span className="sidebar-truncate" style={{ fontSize: 12.5 }}>
-                {node.label}
+                {nodeLabel(node)}
               </span>
               {node.readOnly && <Lock size={11} color="var(--ink-muted)" />}
             </div>
@@ -127,7 +135,7 @@ export const InstructionsView: React.FC<InstructionsViewProps> = ({
               {savedNotice && <span className="badge pass">{t('savedBadge')}</span>}
               <button
                 className="btn btn-cta btn-xs"
-                disabled={saving}
+                disabled={saving || !loaded}
                 onClick={() => void handleSave()}
               >
                 <Save size={12} /> {saving ? t('savingBtn') : t('saveBtn')}
@@ -142,20 +150,25 @@ export const InstructionsView: React.FC<InstructionsViewProps> = ({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <div>
-                    <div style={{ fontWeight: 600 }}>{selectedNode.label}</div>
+                    <div style={{ fontWeight: 600 }}>{nodeLabel(selectedNode)}</div>
                     <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
                       {selectedNode.path}
                     </div>
                   </div>
-                  <span className={`badge ${selectedNode.readOnly ? 'warning' : ''}`}>
+                  {selectedNode.scope !== 'project-memory' && <span className={`badge ${selectedNode.readOnly ? 'warning' : ''}`}>
                     {selectedNode.readOnly ? t('readOnlyNative') : selectedNode.scope}
-                  </span>
+                  </span>}
                 </div>
+                {selectedNode.scope === 'project-memory' && (
+                  <div id="project-memory-hint" className="metric-sub">{t('projectMemoryHint')}</div>
+                )}
                 <textarea
                   className="inst-editor-area"
-                  readOnly={selectedNode.readOnly}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
+                  aria-label={nodeLabel(selectedNode)}
+                  aria-describedby={selectedNode.scope === 'project-memory' ? 'project-memory-hint' : undefined}
+                  readOnly={selectedNode.readOnly || !loaded}
+                  value={loaded ? file.content : ''}
+                  onChange={(e) => setFile({ path: selectedNode.path, content: e.target.value })}
                   placeholder={t('instPlaceholder')}
                 />
               </>

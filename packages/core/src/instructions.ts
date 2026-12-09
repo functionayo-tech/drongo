@@ -59,6 +59,7 @@ export class InstructionEngine {
       'global-default': ['agent.md'],
       'global-agent': ['agents', key!, 'agent.md'],
       'project-shared': ['.drongo', 'agent.md'],
+      'project-memory': ['.drongo', 'memory.md'],
       'project-role': ['.drongo', 'roles', key!, 'agent.md'],
       'project-agent': ['.drongo', 'agents', key!, 'agent.md'],
       'native-project': [key!]
@@ -93,7 +94,7 @@ export class InstructionEngine {
     return this.read(req.scope, req.key);
   }
   list(profiles: AgentProfile[]): InstructionTreeNode[] {
-    return [this.read('global-default'), ...profiles.map(p => this.read('global-agent', p.id)), this.read('project-shared'), ...roles.map(r => this.read('project-role', r)), ...profiles.map(p => this.read('project-agent', p.id)), ...nativeFiles.map(n => this.read('native-project', n)).filter(f => f.node.exists)].map(f => f.node);
+    return [this.read('global-default'), ...profiles.map(p => this.read('global-agent', p.id)), this.read('project-shared'), this.read('project-memory'), ...roles.map(r => this.read('project-role', r)), ...profiles.map(p => this.read('project-agent', p.id)), ...nativeFiles.map(n => this.read('native-project', n)).filter(f => f.node.exists)].map(f => f.node);
   }
   compile(profile: AgentProfile, role: RoleKind, mandate?: Mandate): CompiledInstructionsManifest {
     if (!roles.includes(role)) throw new Error('Invalid role');

@@ -61,7 +61,7 @@ export function validateConfig(c: DrongoConfig) {
   const flags = ['quotaCockpit', 'autoApprovePlan', 'crossModelReview', 'magpieBridge'] as const;
   if (!c || c.version !== 1 || typeof c.projectName !== 'string' || !Array.isArray(c.profiles) ||
       !flags.every(k => typeof c.features?.[k] === 'boolean') ||
-      (c.features.tokenProfile !== undefined && !['eco', 'balanced', 'max'].includes(c.features.tokenProfile)) ||
+      (c.features.tokenProfile !== undefined && !['eco', 'balanced', 'ultra', 'max'].includes(c.features.tokenProfile)) ||
       (c.features.fastFailOnGate !== undefined && typeof c.features.fastFailOnGate !== 'boolean')) {
     throw new Error('Invalid project configuration');
   }

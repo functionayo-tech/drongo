@@ -373,6 +373,11 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   };
   const savings = activeRun?.run.tokenSavings;
   const skipped = (savings?.skippedWorkerCalls ?? 0) + (savings?.skippedVerifierCalls ?? 0);
+  const ultraStats = (['quotaFailovers', 'repoMapBriefs', 'effortEscalations', 'crossModelReviews'] as const)
+    .flatMap(key => {
+      const count = savings?.[key] ?? 0;
+      return count > 0 ? [t(key, { count })] : [];
+    });
 
   return (
     <div className={`workspace-split ${inspectorOpen ? '' : 'inspector-hidden'}`}>
@@ -688,8 +693,9 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                   ))}
                 </div>
                 <div className="mode-pill" role="group" aria-label={t('tokenProfile')}>
-                  {(['eco', 'balanced', 'max'] as const).map(profile => (
+                  {(['eco', 'balanced', 'ultra', 'max'] as const).map(profile => (
                     <button key={profile} aria-pressed={profile === tokenProfile} title={t(`hint_${profile}`)}
+                      className={`profile-${profile}${profile === tokenProfile ? ' active' : ''}`}
                       onClick={() => onChangeTokenProfile(profile)}>{t(`profile_${profile}`)}</button>
                   ))}
                 </div>
@@ -757,13 +763,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           </div>
 
           <div className="aux-body">
-            {savings && (savings.savedInputTokens > 0 || skipped > 0) && (
+            {savings && (savings.savedInputTokens > 0 || skipped > 0 || ultraStats.length > 0) && (
               <button className="savings-pill" onClick={onOpenUsageDrawer}
-                title={t('savingsBreakdown', { workers: savings.skippedWorkerCalls, verifiers: savings.skippedVerifierCalls,
-                  diff: savings.distilledDiffChars, history: savings.compactedHistoryChars, resumes: savings.deltaResumes })}>
+                title={[t('savingsBreakdown', { workers: savings.skippedWorkerCalls, verifiers: savings.skippedVerifierCalls,
+                  diff: savings.distilledDiffChars, history: savings.compactedHistoryChars, resumes: savings.deltaResumes }), ...ultraStats].join(' · ')}>
                 <Zap size={12} />{savings.savedInputTokens > 0
                   ? t('savedTokens', { tokens: fmtTokens(savings.savedInputTokens) })
-                  : t('skippedCalls', { count: skipped })}
+                  : skipped > 0 ? t('skippedCalls', { count: skipped }) : ultraStats[0]}
               </button>
             )}
             {!!activeRun?.run.contextFiles?.length && <div className="pinned-files-bar run-context-files">

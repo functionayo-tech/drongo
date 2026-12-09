@@ -110,16 +110,21 @@ export function buildPinnedContext(root: string, files: string[], forbiddenPaths
       const header = (text ? '\n' : 'Pinned context files:\n') + '--- ' + path.name + ' ---\n';
       const budget = Math.min(8000, maxTotalChars - text.length - header.length);
       if (budget <= 0) continue;
-      const stat = statSync(path.full);
-      if (!stat.isFile()) continue;
-      const fd = openSync(path.full, 'r');
-      try {
-        const bytes = Buffer.alloc(Math.min(stat.size, budget * 4));
-        const n = readSync(fd, bytes);
-        const content = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, n), { stream: n < stat.size });
-        if (!/[\x00-\x08\x0e-\x1f]/.test(content)) text += header + clip(content, budget);
-      } finally { closeSync(fd); }
+      const content = readTextPrefix(path.full, budget * 4);
+      if (content !== undefined) text += header + clip(content, budget);
     } catch { /* Missing, inaccessible, linked or non-text file. */ }
   }
   return text;
+}
+
+export function readTextPrefix(path: string, maxBytes: number) {
+  const stat = statSync(path);
+  if (!stat.isFile()) return;
+  const fd = openSync(path, 'r');
+  try {
+    const bytes = Buffer.alloc(Math.min(stat.size, maxBytes));
+    const n = readSync(fd, bytes);
+    const content = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, n), { stream: n < stat.size });
+    if (!/[\x00-\x08\x0e-\x1f]/.test(content)) return content;
+  } finally { closeSync(fd); }
 }

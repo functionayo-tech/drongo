@@ -95,6 +95,21 @@ export function StepStatusIcon({ state, size = 13 }: { state: Step['state']; siz
   }
 }
 
+export function StepRoutingBadges({ step, t }: { step: Step; t: LiveProcessCardProps['t'] }) {
+  return <>
+    {step.failoverFrom && (
+      <span className="step-relay-badge" title={t('relayHint', { provider: step.failoverFrom })}>
+        {t('relayBadge', { provider: step.failoverFrom })}
+      </span>
+    )}
+    {step.escalatedEffort && (
+      <span className="step-effort-badge" title={t('effortHint', { effort: step.escalatedEffort })}>
+        {t('effortBadge', { effort: step.escalatedEffort })}
+      </span>
+    )}
+  </>;
+}
+
 function ThoughtDisclosure({
   text,
   defaultOpen,
@@ -410,6 +425,7 @@ export const LiveProcessCard: React.FC<LiveProcessCardProps> = ({
                     </span>
 
                     <span className="process-step-tail">
+                      <StepRoutingBadges step={step} t={t} />
                       {tr.toolCount > 0 && (
                         <span className="process-mini-chip mono">
                           <Wrench size={10} /> {tr.toolCount}

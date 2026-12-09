@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
+import { StepRoutingBadges } from './LiveProcessCard';
 import {
   formatDuration,
   type RunTraceViewModel,
@@ -191,6 +192,7 @@ function FlowNodeCard({
 
       <div className="flow-node-meta mono">
         <span>{subtitle}</span>
+        <StepRoutingBadges step={step} t={t} />
         {trace.toolCount > 0 && (
           <span style={{ marginLeft: 'auto', color: 'var(--ink-muted)' }}>
             {t('stepToolCount', { count: trace.toolCount })}

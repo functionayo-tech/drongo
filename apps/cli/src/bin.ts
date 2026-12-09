@@ -5,9 +5,9 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runDoctor } from '@drongo/adapters';
-import type { RoleKind } from '@drongo/protocol';
+import type { RoleKind, TokenProfile } from '@drongo/protocol';
 import { startServer } from './server.js';
-const help = ['drongo init', 'drongo doctor [--json]', 'drongo verify [--agent <id>] [--role <role>] [--live]', 'drongo explain instructions --agent <id> --role <role>', 'drongo run "<intent>" [--auto-approve] [--dry-run]', 'drongo ui [--port 4318] [--no-open]', 'drongo app [--port 0]', 'drongo setup agy-statusline', 'drongo hook agy-statusline', 'drongo agent --help', 'drongo mcp', 'drongo --help'].join('\n');
+const help = ['drongo init', 'drongo doctor [--json]', 'drongo verify [--agent <id>] [--role <role>] [--live]', 'drongo explain instructions --agent <id> --role <role>', 'drongo run "<intent>" [--token-profile eco|balanced|ultra|max] [--auto-approve] [--dry-run]', 'drongo ui [--port 4318] [--no-open]', 'drongo app [--port 0]', 'drongo setup agy-statusline', 'drongo hook agy-statusline', 'drongo agent --help', 'drongo mcp', 'drongo --help'].join('\n');
 export async function main(args = process.argv.slice(2)) {
   if (args[0] === 'agent') return (await import('./agent-cli.js')).agentCli(args.slice(1));
   if (args[0] === 'mcp' && args.length === 1) return (await import('./mcp.js')).serveMcp();
@@ -99,6 +99,9 @@ export async function main(args = process.argv.slice(2)) {
       },
       'dry-run': {
         type: 'boolean'
+      },
+      'token-profile': {
+        type: 'string'
       }
     }
   });
@@ -157,6 +160,7 @@ export async function main(args = process.argv.slice(2)) {
       if (!arg) throw new Error(help);
       const run = o.createRun({
         intent: [arg, ...rest].join(' '),
+        tokenProfile: values['token-profile'] as TokenProfile | undefined,
         autoApprove: values['auto-approve'],
         dryRun: values['dry-run']
       });

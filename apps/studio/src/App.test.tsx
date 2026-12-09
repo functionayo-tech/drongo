@@ -960,6 +960,102 @@ test('run savings open the Usage drawer with current project totals', async t =>
   assert.equal(metric?.querySelector('.metric-sub')?.textContent, '8 skipped LLM calls');
 });
 
+test('selecting Ultra persists the profile and sends it on create and follow-up', async t => {
+  const fixture = createBootstrapFixture();
+  const run = sessionSnapshot('succeeded');
+  run.run.tokenProfile = 'ultra';
+  const { requests } = await mountSession(t, undefined, path => path === '/api/config' ? fixture.config : run, fixture);
+  const profiles = document.querySelector('[aria-label="Token profile"]')!;
+  assert.deepEqual([...profiles.querySelectorAll('button')].map(b => b.textContent), ['Eco', 'Balanced', 'Ultra', 'Max']);
+  const ultra = button('Ultra', profiles);
+  await act(async () => ultra.click());
+  assert.equal(ultra.getAttribute('aria-pressed'), 'true');
+  assert.match(ultra.title, /zero-token repo map.*automatic quota failover/);
+  await typeInto('.composer-box textarea', 'Create a plan');
+  await act(async () => button('Run').click());
+  await typeInto('.composer-box textarea', 'Revise the plan');
+  await act(async () => button('Send').click());
+  const options = { autoApprove: false, mode: 'auto', tokenProfile: 'ultra' };
+  assert.deepEqual(requests, [
+    { path: '/api/config', method: 'PUT', body: { ...fixture.config, features: { ...fixture.config.features, tokenProfile: 'ultra' } } },
+    { path: '/api/runs', method: 'POST', body: { intent: 'Create a plan', ...options } },
+    { path: '/api/runs/session-1/messages', method: 'POST', body: { message: 'Revise the plan', ...options } },
+  ]);
+});
+
+test('Ultra step badges appear on the same step in both views and the savings pill explains all four counters', async t => {
+  const run = sessionSnapshot('executing');
+  run.steps = [{ ...createGoldenReplayFixture().runSnapshot.steps[0], id: 'relayed', kind: 'work', runId: run.run.id,
+    state: 'running', failoverFrom: 'codex', escalatedEffort: 'high' }];
+  run.run.tokenSavings = { savedInputTokens: 0, skippedWorkerCalls: 0, skippedVerifierCalls: 0, distilledDiffChars: 0,
+    compactedHistoryChars: 0, deltaResumes: 0, quotaFailovers: 1, repoMapBriefs: 2, effortEscalations: 3, crossModelReviews: 4 };
+  await mountSession(t, run, () => run);
+  for (const selector of ['.process-card [data-step-id="relayed"]', '.flow-node[data-flow-step-id="relayed"]']) {
+    const row = document.querySelector(selector);
+    assert.ok(row, selector);
+    const relay = row.querySelector<HTMLElement>('.step-relay-badge');
+    assert.equal(relay?.textContent, '⚡ ← codex');
+    assert.match(relay.title, /from codex.*quota/);
+    const effort = row.querySelector<HTMLElement>('.step-effort-badge');
+    assert.equal(effort?.textContent, '↑ high');
+    assert.match(effort.title, /Adaptive escalation.*high/);
+  }
+  const pill = document.querySelector<HTMLButtonElement>('.savings-pill')!;
+  assert.match(pill.title, /Quota failovers: 1 · Repo map briefs: 2 · Effort escalations: 3 · Cross-model reviews: 4/);
+});
+
+test('Usage shows auto-relays and counts healthy live pools once across quota windows', async t => {
+  const fixture = createBootstrapFixture();
+  fixture.preferences = { usagePlacement: 'header' };
+  const window = { id: 'codex-daily', poolId: 'codex', provider: 'Codex', label: 'Daily', windowKind: 'daily' as const,
+    unit: 'percent' as const, confidence: 'exact' as const, observedAt: new Date().toISOString(), source: 'test', remainingPct: 80 };
+  let refreshed = [{ ...window, remainingPct: 5 }];
+  await mountSession(t, undefined, () => refreshed, fixture);
+  fixture.quotas.push(window, { ...window, id: 'codex-weekly', windowKind: 'weekly', remainingPct: 95 },
+    { ...window, id: 'claude', poolId: 'claude', provider: 'Claude', remainingPct: 66 },
+    { ...window, id: 'unknown', poolId: 'unknown', remainingPct: undefined },
+    { ...window, id: 'stale', stale: true, remainingPct: 0 },
+    { ...window, id: 'expired', resetsAt: '2000-01-01T00:00:00Z', remainingPct: 0 });
+  Object.assign(fixture.usageSummary, { skippedLlmCalls: 2, totalQuotaFailovers: 1 });
+  await act(async () => document.querySelector<HTMLButtonElement>('button[title="Usage"]')!.click());
+  const banner = document.querySelector('.drawer-panel .relay-banner')!;
+  assert.match(banner.textContent!, /Combined pool relay: 2\/2 healthy · avg 73% remaining/);
+  assert.match(banner.textContent!, /healthy pool on HTTP 429 or quota exhaustion/);
+  const metric = [...document.querySelectorAll('.metric-card')].find(el => el.querySelector('.metric-label')?.textContent === 'Tokens Saved');
+  assert.equal(metric?.querySelector('.metric-sub')?.textContent, '2 skipped LLM calls · 1 auto-relay');
+  await act(async () => button('Refresh').click());
+  assert.match(banner.textContent!, /0\/1 healthy · avg 5% remaining/);
+  refreshed = [];
+  await act(async () => button('Refresh').click());
+  assert.equal(document.querySelector('.relay-banner'), null);
+});
+
+test('Instructions opens project memory by its localized label and saves edits and clears through the file API', async t => {
+  const fixture = createBootstrapFixture();
+  fixture.preferences = { locale: 'zh' };
+  const shared = { scope: 'project-shared' as const, id: 'project-shared', label: 'project-shared',
+    path: '.drongo/agent.md', readOnly: false, exists: true, byteLength: 7 };
+  const memory = { ...shared, scope: 'project-memory' as const, id: 'project-memory', label: 'project-memory', path: '.drongo/memory.md' };
+  fixture.instructionsTree = [shared, memory];
+  const { requests } = await mountSession(t, undefined, path => path.endsWith('project-shared')
+    ? { node: shared, content: 'Shared rules' } : { node: memory, content: 'Saved context' }, fixture);
+  await act(async () => button('指令规则').click());
+  const label = '项目持久记忆 (.drongo/memory.md)';
+  const entry = [...document.querySelectorAll<HTMLButtonElement>('.inst-rail button')].find(b => b.textContent?.includes(label));
+  assert.ok(entry);
+  await act(async () => entry.click());
+  assert.ok(requests.some(r => r.method === 'GET' && r.path === '/api/instructions/file?scope=project-memory'));
+  const editor = document.querySelector<HTMLTextAreaElement>('.inst-editor-area')!;
+  assert.equal(editor.getAttribute('aria-label'), label);
+  assert.match(document.querySelector('#project-memory-hint')!.textContent!, /跨会话记忆.*编辑或清空/);
+  assert.equal(editor.value, 'Saved context');
+  for (const content of ['Updated context', '']) {
+    await typeInto('.inst-editor-area', content);
+    await act(async () => button('保存').click());
+    assert.deepEqual(requests.at(-1), { path: '/api/instructions/file', method: 'PUT', body: { scope: 'project-memory', content } });
+  }
+});
+
 test('file picker ignores late results, preserves pins on send failure, and resets on New Task', async t => {
   let finishSlow!: (files: string[]) => void;
   const slowResult = new Promise<string[]>(resolve => { finishSlow = resolve; });

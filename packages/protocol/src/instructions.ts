@@ -4,6 +4,7 @@ export type InstructionScope =
   | 'global-default'
   | 'global-agent'
   | 'project-shared'
+  | 'project-memory'
   | 'project-role'
   | 'project-agent'
   | 'native-project'

@@ -52,7 +52,7 @@ export type AttemptOutcome =
 export type VerdictDecision = 'PASS' | 'REJECT';
 
 export type RunMode = 'auto' | 'chat' | 'build';
-export type TokenProfile = 'eco' | 'balanced' | 'max';
+export type TokenProfile = 'eco' | 'balanced' | 'ultra' | 'max';
 export type TaskComplexity = 'trivial' | 'standard' | 'complex';
 
 export interface TokenSavingsBreakdown {
@@ -62,6 +62,10 @@ export interface TokenSavingsBreakdown {
   deltaResumes: number;
   distilledDiffChars: number;
   compactedHistoryChars: number;
+  quotaFailovers?: number;
+  repoMapBriefs?: number;
+  effortEscalations?: number;
+  crossModelReviews?: number;
 }
 
 export interface AcceptanceCriterion {
@@ -130,6 +134,8 @@ export interface Step {
   assignedProfileName?: string;
   assignedAdapter?: AdapterKind;
   assignedModel?: string;
+  escalatedEffort?: string;
+  failoverFrom?: string;
   routingReason?: string;
   contextUsedTokens?: number;
   contextLimitTokens?: number;

@@ -17,6 +17,15 @@ export const UsageQuotaView: React.FC<UsageQuotaViewProps> = ({
   t,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
+  const remainingByPool = new Map<string, number>();
+  const now = Date.now();
+  for (const q of quotas) {
+    if (q.remainingPct === undefined || q.stale || (q.resetsAt && Date.parse(q.resetsAt) <= now)) continue;
+    // The tightest live window limits a pool, even when another window has capacity.
+    remainingByPool.set(q.poolId, Math.min(q.remainingPct, remainingByPool.get(q.poolId) ?? q.remainingPct));
+  }
+  const remaining = [...remainingByPool.values()];
+  const relays = usage.totalQuotaFailovers ?? 0;
 
   const totalTokens = usage.totalInputTokens + usage.totalOutputTokens;
   const cacheRate =
@@ -70,7 +79,10 @@ export const UsageQuotaView: React.FC<UsageQuotaViewProps> = ({
           <div className="metric-card">
             <div className="metric-label">{t('tokensSaved')}</div>
             <div className="metric-value mono" style={{ color: 'var(--emerald)' }}>{fmtTokens(usage.totalSavedTokens ?? 0)}</div>
-            <div className="metric-sub">{t('skippedCalls', { count: usage.skippedLlmCalls ?? 0 })}</div>
+            <div className="metric-sub">
+              {t('skippedCalls', { count: usage.skippedLlmCalls ?? 0 })}
+              {relays > 0 && ` · ${t(relays === 1 ? 'autoRelay' : 'autoRelays', { count: relays })}`}
+            </div>
           </div>
           <div className="metric-card">
             <div className="metric-label">{t('kpiApiSpend')}</div>
@@ -109,6 +121,16 @@ export const UsageQuotaView: React.FC<UsageQuotaViewProps> = ({
             </div>
           </div>
 
+          {remaining.length > 0 && (
+            <div className="relay-banner" role="status">
+              <strong>{t('relayStatus', {
+                healthy: remaining.filter(pct => pct > 5).length,
+                total: remaining.length,
+                avg: Math.round(remaining.reduce((sum, pct) => sum + pct, 0) / remaining.length),
+              })}</strong>
+              <span>{t('relayNote')}</span>
+            </div>
+          )}
           <div className="sheet-grid">
             {quotas.map((q) => {
               const conf = confidenceBadge(q.confidence);

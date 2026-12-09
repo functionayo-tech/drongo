@@ -247,7 +247,7 @@ export default function App() {
     let current = true;
     void studioApi.bootstrap().then(fresh => {
       if (current && fresh.projectId === projectId) {
-        setData(prev => prev?.projectId === projectId ? { ...prev, usageSummary: fresh.usageSummary } : prev);
+        setData(prev => prev?.projectId === projectId ? { ...prev, usageSummary: fresh.usageSummary, quotas: fresh.quotas } : prev);
       }
     }).catch(() => {});
     return () => { current = false; };

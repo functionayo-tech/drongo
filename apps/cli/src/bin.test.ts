@@ -47,3 +47,18 @@ test('CLI runs directly and through a link, and stays silent on import', t => {
   assert.equal(imported.status, 0, imported.stderr);
   assert.equal(imported.stdout, '');
 });
+
+test('run accepts an Ultra token profile override', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'drongo-ultra-cli-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const bin = fileURLToPath(new URL('./bin.js', import.meta.url));
+  const child = spawnSync(process.execPath, [bin, 'run', 'Fix a typo', '--dry-run', '--token-profile', 'ultra'], {
+    cwd, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    env: { ...process.env, HOME: cwd, USERPROFILE: cwd, XDG_CONFIG_HOME: cwd, DRONGO_MAGPIE_URL: 'disabled:' }
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const snapshot = JSON.parse(child.stdout);
+  assert.equal(snapshot.run.tokenProfile, 'ultra');
+  assert.equal(snapshot.run.state, 'awaiting_approval');
+});

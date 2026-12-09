@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -11,6 +11,7 @@ import type { BossChatMessage, DoctorReport, QuotaWindow } from '@drongo/protoco
 import { git } from '@drongo/runtime';
 import { adapters, type AttemptInput } from '@drongo/adapters';
 import { buildPinnedContext, classifyTaskComplexity, compactConversation, compressGateResults, distillDiff, DrongoOrchestrator, estimateTokens, forbidden, InstructionEngine, recommendConfig, route, Store } from './index.js';
+import { buildRepoBrief, isQuotaExhaustedError, readProjectMemory, recordProjectMemory } from './index.js';
 const doctor: DoctorReport = {
   checkedAt: 'now',
   platform: 'test',
@@ -391,9 +392,23 @@ test('editing from another orchestrator waits for cancellation before reusing th
   assert.deepEqual(done.messages.map(m => m.content), ['Replacement', 'Dry-run commander']);
   assert.equal(done.run.state, 'awaiting_approval');
 });
+const originalFetch = globalThis.fetch;
 function workflowFixture(t: TestContext, root: string) {
-  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
-  return { doctor, globalDir: join(root, 'global'), quotaProbe: { codexSessionsDir: join(root, 'sessions'), skipOpenUsage: true } };
+  // A benchmark can open multiple fixtures under the same test's mock tracker.
+  if (globalThis.fetch === originalFetch) t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+  return {
+    doctor,
+    globalDir: join(root, 'global'),
+    quotaProbe: {
+      codexSessionsDir: join(root, 'sessions'),
+      claudeProjectsDir: join(root, 'claude-projects'),
+      antigravityStatuslineFile: join(root, 'agy-status.json'),
+      antigravityHistoryFile: join(root, 'agy-history.json'),
+      antigravityConversationsDir: join(root, 'agy-convos'),
+      geminiTmpDir: join(root, 'gemini-tmp'),
+      skipOpenUsage: true
+    }
+  };
 }
 test('a clarification pauses before work and confirmed answers reach both planner and worker', async t => {
   const root = project(t);
@@ -429,6 +444,8 @@ test('a clarification pauses before work and confirmed answers reach both planne
   }
   assert.deepEqual(o.getRun(id), paused);
   const resumed = o.answerClarification(id, { clarificationId: pending.id, answers });
+  assert.match(readProjectMemory(root), /Which format\?.*CSV/);
+  assert.doesNotMatch(readProjectMemory(root), /Untrusted label/);
   assert.equal(resumed.run.state, 'planning');
   assert.equal(resumed.pendingClarification, undefined);
   assert.deepEqual(resumed.events.slice(-2).map(e => e.kind), ['decision.resolved', 'state.changed']);
@@ -1150,4 +1167,217 @@ test('an explicit question takes one Commander call and measures less input than
   assert.ok(costs.chat < costs.build * 0.6);
   t.diagnostic('Q&A estimated input tokens, full harness ' + costs.build + ', chat ' + costs.chat + ', reduction ' +
     ((1 - costs.chat / costs.build) * 100).toFixed(1) + '%');
+});
+
+test('host scout canonicalizes the root and filters every source of repository evidence', t => {
+  const root = project(t), outside = project(t);
+  const alias = join(outside, 'alias');
+  symlinkSync(realpathSync.native(root), alias, 'junction');
+  mkdirSync(join(root, 'src', 'queue'), { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ workspaces: ['apps/*'], scripts: { test: 'secret-command' } }));
+  writeFileSync(join(root, 'src/queue/jobs.ts'), 'export async function scheduleJob() {\n}\n');
+  writeFileSync(join(root, '调度器.py'), 'def enqueue():\n    pass\n');
+  writeFileSync(join(root, 'queue.bin'), Buffer.from([0, 1, 2]));
+  for (const dir of ['private', 'dist', 'build', 'release', 'coverage', 'node_modules', '.drongo']) {
+    mkdirSync(join(root, dir));
+    writeFileSync(join(root, dir, 'queue-hidden.ts'), 'export class Hidden {}');
+  }
+  writeFileSync(join(root, '.env.queue'), 'export const Hidden = 1');
+  git(root, ['init', '-q']);
+  git(root, ['add', '.']);
+  git(root, ['commit', '-qm', 'seed']);
+  symlinkSync(outside, join(root, 'queue-link'), 'junction');
+  writeFileSync(join(outside, 'queue-outside.ts'), 'export class Hidden {}');
+  const brief = buildRepoBrief(alias, 'Update queue and 调度器', ['private/**']);
+  assert.deepEqual(brief, buildRepoBrief(realpathSync.native(root), 'Update queue and 调度器', ['private/**']));
+  assert.match(brief.text, /4 files/);
+  assert.match(brief.text, /src\/queue\//);
+  assert.match(brief.text, /workspaces: apps\/\*.*scripts: test/);
+  assert.match(brief.text, /Recent files: .*jobs\.ts/);
+  assert.match(brief.text, /export async function scheduleJob/);
+  assert.match(brief.text, /def enqueue/);
+  assert.deepEqual(brief.matchedFiles.sort(), ['src/queue/jobs.ts', '调度器.py']);
+  assert.doesNotMatch(brief.text, /private|Hidden|hidden|secret-command|\.env|\.git|queue-link|queue-outside/);
+  assert.equal(brief.savedTokenEstimate, 1200);
+  assert.equal(buildRepoBrief(root, 'queue', [], 41).text.length, 41);
+});
+
+test('Ultra quota nudges use fresh windows, respect exclusions, and keep explicit verifier independence strict', t => {
+  const c = recommendConfig(project(t), doctor);
+  const a = { ...c.profiles[0], id: 'a', poolId: 'first' };
+  const b = { ...a, id: 'b', adapter: 'antigravity' as const, poolId: 'second' };
+  c.profiles = [a, b];
+  const window: QuotaWindow = { id: 'q', poolId: 'second', provider: 'fixture', label: '', unit: 'percent',
+    windowKind: '5h', observedAt: new Date().toISOString(), source: 'fixture', confidence: 'exact' };
+  const score = (remainingPct: number, stale = false) => route(c, 'worker', undefined, undefined, {
+    tokenProfile: 'ultra', excludeProfileIds: [a.id], preferDifferentFrom: a, quotas: [{ ...window, remainingPct, stale }]
+  }).reason;
+  assert.match(score(5), /quota=-18/);
+  assert.match(score(19), /quota=-6/);
+  assert.doesNotMatch(score(19), /spread=/);
+  assert.match(score(20), /spread=4/);
+  assert.match(score(70), /quota=4/);
+  assert.doesNotMatch(score(70, true), /quota=/);
+  c.profiles = [a, { ...a, id: 'alias' }];
+  assert.equal(route(c, 'verifier', undefined, a, { forceCrossModel: true }).profile.id, a.id);
+  c.features.crossModelReview = true;
+  assert.throws(() => route(c, 'verifier', undefined, a, { forceCrossModel: true }), /No eligible verifier/);
+});
+
+test('project memory is cold-readable, FIFO bounded, deduplicated and editable through instructions', t => {
+  const root = project(t);
+  assert.equal(readProjectMemory(root), '');
+  assert.ok(!existsSync(join(root, '.drongo')));
+  const engine = new InstructionEngine(root, join(root, 'global'));
+  const node = engine.list([]).find(n => n.scope === 'project-memory')!;
+  assert.equal(node.readOnly, false);
+  assert.equal(node.exists, false);
+  engine.write({ scope: 'project-memory', content: '- first\n' });
+  recordProjectMemory(root, ['first', 'second', 'second', '\n third ']);
+  assert.equal(readProjectMemory(root), '- first\n- second\n- third');
+  assert.equal(readProjectMemory(root, 12), '- first');
+  recordProjectMemory(root, ['fourth'], 20);
+  assert.equal(engine.read('project-memory').content, '- third\n- fourth\n');
+  assert.ok(!existsSync(join(root, 'AGENTS.md')) && !existsSync(join(root, 'CLAUDE.md')));
+  const linked = project(t), outside = project(t);
+  symlinkSync(outside, join(linked, '.drongo'), 'junction');
+  assert.equal(readProjectMemory(linked), '');
+  assert.throws(() => recordProjectMemory(linked, ['escape']), /link/i);
+  assert.ok(!existsSync(join(outside, 'memory.md')));
+});
+
+test('quota relay keeps the step, records both attempts, and cools the pool across roles', async t => {
+  const root = project(t);
+  const calls: AttemptInput[] = [];
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root),
+    gates: [{ id: 'check', command: process.execPath, args: ['-e', ''] }],
+    executor: async i => {
+      calls.push(i);
+      if (i.role === 'worker' && i.profile.id === 'codex') {
+        writeFileSync(join(i.cwd, 'partial.txt'), 'partial progress');
+        return { ok: false, text: "You've hit your usage limit (429)", sessionRef: 'codex-only' };
+      }
+      if (i.role === 'worker') assert.equal(readFileSync(join(i.cwd, 'partial.txt'), 'utf8'), 'partial progress');
+      return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS"}' : 'Proceed' };
+    } });
+  const codex = { ...o.config.profiles[0], name: 'codex' };
+  o.saveConfig({ ...o.config, profiles: [{ ...codex, specialties: ['backend'] },
+    { ...codex, id: 'antigravity', name: 'Antigravity Pro', adapter: 'antigravity', specialties: [] }] });
+  const s = await o.dispatch({ intent: 'Implement the queue', autoApprove: true });
+  assert.equal(s.run.state, 'succeeded', s.run.error);
+  assert.deepEqual(calls.map(i => i.profile.id), ['codex', 'codex', 'antigravity', 'antigravity']);
+  const [, first, second] = calls;
+  assert.equal(realpathSync.native(first.cwd), realpathSync.native(second.cwd));
+  assert.equal(first.prompt, second.prompt);
+  assert.equal(second.sessionRef, undefined);
+  const work = s.steps.filter(step => step.kind === 'work');
+  assert.equal(work.length, 1);
+  assert.equal(work[0].assignedProfileId, 'antigravity');
+  assert.equal(work[0].failoverFrom, 'codex');
+  assert.deepEqual(s.attempts.filter(a => a.stepId === work[0].id).map(a => [a.ordinal, a.outcome]), [[1, 'failed'], [2, 'succeeded']]);
+  assert.ok(s.events.some(e => e.stepId === work[0].id && e.kind === 'step.started' && e.payload.failoverFrom === 'codex' && e.payload.profile === 'Antigravity Pro'));
+  assert.equal(s.run.tokenSavings?.quotaFailovers, 1);
+  assert.equal(o.getUsageSummary().totalQuotaFailovers, 1);
+  assert.ok(isQuotaExhaustedError('RESOURCE HAS BEEN EXHAUSTED'));
+  assert.ok(!isQuotaExhaustedError('Unexpected syntax error'));
+});
+
+test('Ultra skips rejected host candidates, raises effort and reviews the repaired patch across subscriptions', async t => {
+  const root = project(t);
+  writeFileSync(join(root, 'queue.ts'), 'export class Queue {}\n');
+  writeFileSync(join(root, 'queue-private.ts'), 'export class PrivateQueue {}\n');
+  recordProjectMemory(root, ['Use FIFO ordering']);
+  const calls: { role: string; id: string; effort?: string; prompt: string }[] = [];
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root),
+    gates: [{ id: 'queue-behavior', command: process.execPath, args: ['-e', 'process.exit(require("fs").existsSync("fixed.txt") ? 0 : 1)'] }],
+    executor: async i => {
+      calls.push({ role: i.role, id: i.profile.id, effort: i.profile.reasoningEffort, prompt: i.prompt });
+      if (i.role === 'worker' && i.run.reworkRound) writeFileSync(join(i.cwd, 'fixed.txt'), 'fixed');
+      return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS"}' : 'Implement the queue' };
+    } });
+  const codex = o.config.profiles[0];
+  o.saveConfig({ ...o.config, features: { ...o.config.features, tokenProfile: 'ultra', crossModelReview: false },
+    profiles: [codex, { ...codex, id: 'other', name: 'Second subscription', adapter: 'antigravity' }] });
+  o.writeInstruction({ scope: 'project-role', key: 'worker',
+    content: '\x60\x60\x60drongo-permissions\n{"forbiddenPaths":["queue-private.ts"]}\n\x60\x60\x60' });
+  const s = await o.dispatch({ intent: 'Implement the queue', mode: 'build', autoApprove: true });
+  assert.equal(s.run.state, 'succeeded', s.run.error);
+  assert.deepEqual(calls.map(c => [c.role, c.id]), [['commander', 'codex'], ['worker', 'other'], ['worker', 'other'], ['verifier', 'codex']]);
+  assert.deepEqual(calls.filter(c => c.role === 'worker').map(c => c.effort), ['medium', 'high']);
+  assert.deepEqual(s.steps.filter(s => s.kind === 'work').map(s => s.escalatedEffort), [undefined, 'high']);
+  for (const call of calls.slice(0, 2)) {
+    assert.match(call.prompt, /export class Queue/);
+    assert.match(call.prompt, /Use FIFO ordering/);
+    assert.doesNotMatch(call.prompt, /PrivateQueue|queue-private\.ts/);
+  }
+  assert.doesNotMatch(calls[2].prompt, /Repository \(/);
+  assert.match(calls[3].prompt, /adversarial senior reviewer.*regressions.*security flaws/);
+  assert.deepEqual(s.verdicts.map(v => v.decision), ['REJECT', 'PASS']);
+  assert.equal(s.verdicts[0].reviewerProfileId, 'host-gate-fast-fail');
+  const savings = s.run.tokenSavings!;
+  assert.equal(savings.skippedVerifierCalls, 1);
+  assert.equal(savings.repoMapBriefs, 1);
+  assert.ok(savings.savedInputTokens >= 1200);
+  assert.equal(savings.effortEscalations, 1);
+  assert.equal(savings.crossModelReviews, 1);
+  assert.match(readProjectMemory(root), /Passed gates: queue-behavior[\s\S]*fixed\.txt/);
+});
+
+test('Ultra with a single enabled profile escalates through xhigh and delivers', async t => {
+  const root = project(t);
+  const efforts: (string | undefined)[] = [];
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => {
+    if (i.role === 'worker') {
+      efforts.push(i.profile.reasoningEffort);
+      return { ok: efforts.length === 3, text: 'worker check' };
+    }
+    return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS"}' : 'Plan' };
+  } });
+  const s = await o.dispatch({ intent: 'Fix a typo', tokenProfile: 'ultra', dryRun: true, autoApprove: true });
+  assert.equal(s.run.state, 'succeeded', s.run.error);
+  assert.deepEqual(efforts, ['low', 'high', 'xhigh']);
+  assert.equal(s.run.tokenSavings?.skippedVerifierCalls, 2);
+  assert.equal(s.run.tokenSavings?.effortEscalations, 2);
+  assert.equal(s.run.tokenSavings?.crossModelReviews ?? 0, 0);
+  assert.equal(s.verdicts.at(-1)?.reviewerProfileId, 'codex');
+});
+
+test('HTTP 429 relays stop after two retries and cooled subscriptions become eligible after five minutes', async t => {
+  const root = project(t);
+  const models: string[] = [];
+  let limited = true;
+  const server = createServer(async (req, res) => {
+    const body: Buffer[] = [];
+    for await (const chunk of req) body.push(chunk);
+    models.push(JSON.parse(Buffer.concat(body).toString()).model);
+    if (limited) { res.writeHead(429).end(); return; }
+    res.end(JSON.stringify({ choices: [{ message: { content: 'Answer' } }] }));
+  });
+  await new Promise<void>(ready => server.listen(0, '127.0.0.1', ready));
+  t.after(() => server.close());
+  const endpoint = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const request = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url: string, init?: RequestInit) =>
+    String(url).startsWith(endpoint + '/') ? request(url, init) : Promise.resolve(new Response(null, { status: 404 })));
+  await using o = await DrongoOrchestrator.open(root, { doctor, globalDir: join(root, 'global'),
+    quotaProbe: { codexSessionsDir: join(root, 'sessions'), skipOpenUsage: true } });
+  const profiles = ['a', 'b', 'c', 'd'].map(id => ({
+    ...o.config.profiles[0], id, name: id, adapter: 'openai-http' as const, model: id, poolId: id, endpoint
+  }));
+  o.saveConfig({ ...o.config, profiles, defaultCommanderId: 'a', defaultVerifierId: 'a' });
+  const ask = () => o.dispatch({ intent: 'Explain the queue', mode: 'chat' });
+  const failed = await ask();
+  assert.equal(failed.run.state, 'failed');
+  assert.match(failed.run.error!, /HTTP 429/);
+  assert.equal(failed.steps.length, 1);
+  assert.equal(failed.run.tokenSavings?.quotaFailovers, 2);
+  assert.deepEqual(models, ['a', 'b', 'c']);
+  limited = false;
+  assert.equal((await ask()).run.state, 'succeeded');
+  assert.equal(models.at(-1), 'd');
+  const expired = Date.now() + 300_001;
+  t.mock.method(Date, 'now', () => expired);
+  assert.equal((await ask()).run.state, 'succeeded');
+  assert.equal(models.at(-1), 'a');
+  assert.equal(o.getUsageSummary().totalQuotaFailovers, 2);
 });

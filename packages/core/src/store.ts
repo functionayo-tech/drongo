@@ -24,6 +24,7 @@ export interface RunContext extends Pick<Run, 'mode' | 'tokenProfile' | 'context
   dryRun: boolean;
   gates?: GateCommand[];
   plan?: string;
+  repoBrief?: { text: string; forbiddenPaths: string[] };
   pendingClarification?: PendingClarification;
   clarificationHistory?: { question: string; answer: string }[];
   pendingAutoApprove?: boolean;

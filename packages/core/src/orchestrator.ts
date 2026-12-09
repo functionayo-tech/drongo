@@ -13,7 +13,9 @@ import { globalConfigDir, loadConfig, readConfig, roles, saveConfig } from './co
 import { buildPinnedContext, classifyTaskComplexity, compactConversation, compressGateResults, distillDiff, estimateTokens, projectFilePath } from './context-budget.js';
 import { forbidden, hash, InstructionEngine } from './instructions.js';
 import { projectIdForPath } from './projects.js';
-import { route } from './router.js';
+import { differentModel, profilePool, route } from './router.js';
+import { buildRepoBrief } from './repo-scout.js';
+import { readProjectMemory, recordProjectMemory } from './memory.js';
 import { emptyTokenSavings, isCurrentStep, Store } from './store.js';
 import type { RunContext } from './store.js';
 export interface StepInput extends AttemptInput {
@@ -32,10 +34,18 @@ export interface OrchestratorOptions {
 const now = () => new Date().toISOString();
 const workerInstruction = 'Implement in this workspace, or return a unified git diff for host application.';
 const reviewInstruction = 'Review this candidate against the goal as amended by any user rework requirement, and check the host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.';
+export function isQuotaExhaustedError(text: string): boolean {
+  return /\b429\b|rate.?limit|usage.?limit|quota|resource has been exhausted|too many requests|insufficient_quota|limit reached|try again at|overloaded/i.test(text);
+}
+function workerEffort(round: number, complexity: ReturnType<typeof classifyTaskComplexity>) {
+  if (round >= 2) return 'xhigh';
+  if (round === 1 || complexity === 'complex') return 'high';
+  return complexity === 'trivial' ? 'low' : 'medium';
+}
 function runSettings(req: Pick<CreateRunRequest, 'mode' | 'tokenProfile' | 'contextFiles'>, config: DrongoConfig, previous?: Run) {
   const { mode = previous?.mode ?? 'auto', tokenProfile = previous?.tokenProfile ?? config.features.tokenProfile ?? 'balanced',
     contextFiles = previous?.contextFiles ?? [] } = req;
-  if (!['auto', 'chat', 'build'].includes(mode) || !['eco', 'balanced', 'max'].includes(tokenProfile) ||
+  if (!['auto', 'chat', 'build'].includes(mode) || !['eco', 'balanced', 'ultra', 'max'].includes(tokenProfile) ||
       !Array.isArray(contextFiles) || contextFiles.length > 12 || !contextFiles.every(f => typeof f === 'string' && f.trim())) {
     throw new Error('Invalid mode, token profile or context files');
   }
@@ -232,6 +242,7 @@ export class DrongoOrchestrator {
   }>();
   config: DrongoConfig;
   private quotaCache: QuotaWindow[] = [];
+  private cooledPools = new Map<string, number>();
   private quotaUpdated = 0;
   private collecting?: Promise<QuotaWindow[]>;
   private modelCache?: DiscoveredModels;
@@ -245,7 +256,7 @@ export class DrongoOrchestrator {
     this.trees = new WorktreeManager(projectRoot);
   }
   static async open(root = process.cwd(), options: OrchestratorOptions = {}) {
-    const o = new DrongoOrchestrator(realpathSync(root), options.doctor ?? (await runDoctor(root)), options);
+    const o = new DrongoOrchestrator(realpathSync.native(root), options.doctor ?? (await runDoctor(root)), options);
     try {
       await o.refreshQuotas();
       return o;
@@ -260,17 +271,20 @@ export class DrongoOrchestrator {
   listRuns() {
     return this.store.list('runs').reverse();
   }
-  listProjectFiles(query = '', limit = 40): string[] {
-    const files: string[] = [];
-    const needle = query.toLowerCase();
+  private projectForbiddenPaths(extra: string[] = []) {
     const profiles = this.config.profiles.filter(p => p.enabled);
-    const denied = new Set(forbidden);
+    const denied = new Set([...forbidden, ...extra]);
     for (const profile of profiles.length ? profiles : [simulated]) {
       for (const role of profile.roles.filter(r => r !== 'verifier')) {
         for (const pattern of this.instructions.compile(profile, role).permissionSummary.forbiddenPaths) denied.add(pattern);
       }
     }
-    const forbiddenPaths = [...denied];
+    return [...denied];
+  }
+  listProjectFiles(query = '', limit = 40): string[] {
+    const files: string[] = [];
+    const needle = query.toLowerCase();
+    const forbiddenPaths = this.projectForbiddenPaths();
     const excluded = /(?:^|\/)(?:\.git|node_modules|\.drongo|dist|release)(?:\/|$)/i;
     const add = (name: string) => {
       if (excluded.test(name) || !name.toLowerCase().includes(needle)) return;
@@ -772,7 +786,9 @@ export class DrongoOrchestrator {
       ctx.ownerPid = process.pid;
       this.store.setContext(id, ctx);
       this.chat(id, 'user', req.skip ? 'Skipped clarification.' : confirmed.map(a => a.question + ' — ' + a.answer).join('\n'));
-      return this.transition(current, 'planning');
+      const resumed = this.transition(current, 'planning');
+      this.remember(ctx, confirmed.map(a => a.question + ' — ' + a.answer));
+      return resumed;
     });
     this.event(id, 'decision.resolved', { clarificationId: req.clarificationId, skipped: !!req.skip });
     this.event(id, 'state.changed', { state: 'planning' });
@@ -785,6 +801,7 @@ export class DrongoOrchestrator {
       if (step.sessionStartEpoch === undefined) this.store.put('steps', { ...step, sessionStartEpoch: ctx.sessionStartEpoch ?? 0 });
     }
     ctx.sessionStartEpoch = run.leaseEpoch + 1;
+    delete ctx.repoBrief;
     return ctx.sessionStartEpoch;
   }
   private updateGoal(run: Run, prompt: string) {
@@ -964,33 +981,85 @@ export class DrongoOrchestrator {
       args: ['-e', 'process.exit(0)']
     }] : defaultGates(cwd));
   }
+  private remember(ctx: RunContext, entries: string[]) {
+    try {
+      if (!ctx.dryRun || existsSync(join(this.projectRoot, '.drongo'))) recordProjectMemory(this.projectRoot, entries);
+    } catch { /* Optional project memory must not block a delivery or clarification. */ }
+  }
+  private activeCooledPools() {
+    for (const [pool, until] of this.cooledPools) {
+      if (until <= Date.now()) this.cooledPools.delete(pool);
+    }
+    return new Set(this.cooledPools.keys());
+  }
   private async attempt(id: string, ctx: RunContext, role: RoleKind, cwd: string, prompt: string, gates: GateCommandResult[], signal: AbortSignal, worker?: AgentProfile) {
     signal.throwIfAborted();
     const run = this.store.get('runs', id);
     const specialty = role === 'commander' ? 'architecture' : role === 'verifier' ? 'tests' : /frontend|界面|页面/i.test(run.intent) ? 'frontend' : /docs|文档/i.test(run.intent) ? 'docs' : 'backend';
     const complexity = classifyTaskComplexity(run.intent, ctx.contextFiles);
     const tokenProfile = ctx.tokenProfile ?? this.config.features.tokenProfile ?? 'balanced';
-    let {
-      profile,
-      reason
-    } = ctx.dryRun && !this.config.profiles.length ? {
+    const kind = role === 'commander' ? 'plan' : role === 'verifier' ? 'verify' : 'work';
+    const steps = this.store.list('steps', id).filter(s => isCurrentStep(s, ctx));
+    const prev = steps.filter(s => s.kind === kind);
+    const commanderId = steps.findLast(s => s.kind === 'plan')?.assignedProfileId;
+    const tried = new Set<string>();
+    const select = () => route(this.config, role, specialty, worker, {
+      quotas: this.getQuotas(), complexity, tokenProfile, excludeProfileIds: tried, cooledPools: this.activeCooledPools(),
+      preferDifferentFrom: worker ?? (role === 'worker' ? this.config.profiles.find(p => p.id === commanderId) : undefined),
+      forceCrossModel: tokenProfile === 'ultra'
+    });
+    let selection = ctx.dryRun && !this.config.profiles.length ? {
       profile: simulated,
       reason: 'Dry-run simulation'
-    } : route(this.config, role, specialty, worker, { quotas: this.getQuotas(), complexity, tokenProfile });
-    if (role !== 'commander' && tokenProfile !== 'max' && ['high', 'xhigh', 'max'].includes(profile.reasoningEffort ?? '')) {
+    } : select();
+    const step: Step = {
+      id: randomUUID(), runId: id, logicalKey: kind, sessionStartEpoch: ctx.sessionStartEpoch ?? 0,
+      title: role, description: prompt.slice(0, 2000), revision: prev.length + 1, kind,
+      deps: steps.length ? [steps.at(-1)!.id] : [], role, specialty, state: 'running', startedAt: now()
+    };
+    const effort = tokenProfile === 'ultra' && role === 'worker' ? workerEffort(run.reworkRound, complexity) : undefined;
+    if (effort && effort !== workerEffort(0, complexity)) {
+      step.escalatedEffort = effort;
+      ctx.tokenSavings.effortEscalations = (ctx.tokenSavings.effortEscalations ?? 0) + 1;
+    }
+    for (;;) {
+      const { profile, reason } = selection;
+      Object.assign(step, {
+        assignedProfileId: profile.id, assignedProfileName: profile.name, assignedAdapter: profile.adapter,
+        assignedModel: profile.model, routingReason: reason
+      });
+      const completed = await this.runAttempt(ctx, step, effort ? { ...profile, reasoningEffort: effort } : profile,
+        cwd, prompt, gates, signal, prev, tried.size);
+      if (completed.result.ok || !isQuotaExhaustedError(completed.result.text) ||
+          (ctx.dryRun && (!this.options.executor || !this.config.profiles.length))) return completed;
+      signal.throwIfAborted();
+      if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
+      this.cooledPools.set(profilePool(profile), Date.now() + 300_000);
+      tried.add(profile.id);
+      if (tried.size >= 3) return completed;
+      try { selection = select(); } catch { return completed; }
+      step.failoverFrom = profile.name;
+      ctx.tokenSavings.quotaFailovers = (ctx.tokenSavings.quotaFailovers ?? 0) + 1;
+    }
+  }
+  private async runAttempt(ctx: RunContext, step: Step, profile: AgentProfile, cwd: string, prompt: string,
+    gates: GateCommandResult[], signal: AbortSignal, prev: Step[], relay: number) {
+    const { runId: id, kind, role } = step;
+    const run = this.store.get('runs', id);
+    const tokenProfile = ctx.tokenProfile ?? this.config.features.tokenProfile ?? 'balanced';
+    if (role !== 'commander' && tokenProfile !== 'max' && tokenProfile !== 'ultra' && ['high', 'xhigh', 'max'].includes(profile.reasoningEffort ?? '')) {
+      const complexity = classifyTaskComplexity(run.intent, ctx.contextFiles);
       if (complexity === 'trivial') profile = { ...profile, reasoningEffort: 'low' };
       else if (complexity === 'standard' && tokenProfile === 'eco') profile = { ...profile, reasoningEffort: 'medium' };
     }
     const manifest = this.instructions.compile(profile, role, run.mandate);
-    const kind = role === 'commander' ? 'plan' : role === 'verifier' ? 'verify' : 'work';
-    const steps = this.store.list('steps', id).filter(s => isCurrentStep(s, ctx)),
-      prev = steps.filter(s => s.kind === kind);
     const workerSteps = new Set(prev.map(s => s.id));
-    const previous = role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter)
+    const previous = !relay && role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter)
       ? this.store.list('attempts', id).findLast(a => workerSteps.has(a.stepId))
       : undefined;
     const sessionRef = previous?.profileId === profile.id && previous.model === profile.model &&
-      previous.adapter === profile.adapter && previous.workspacePath === cwd ? previous.sessionRef : undefined;
+      previous.adapter === profile.adapter && previous.workspacePath && existsSync(previous.workspacePath) &&
+      realpathSync.native(previous.workspacePath) === realpathSync.native(cwd) ? previous.sessionRef : undefined;
     if (sessionRef && tokenProfile !== 'max' && (ctx.userFeedback || ctx.verifierFeedback)) {
       const feedback = ctx.verifierFeedback;
       const delta = ['Revise the candidate in this workspace.', ctx.userFeedback && 'User rework requirement: ' + ctx.userFeedback,
@@ -998,35 +1067,34 @@ export class DrongoOrchestrator {
       ctx.tokenSavings.deltaResumes++;
       ctx.tokenSavings.savedInputTokens += estimateTokens(Math.max(0, prompt.length - delta.length));
       prompt = delta;
-    } else if (role !== 'verifier' && ctx.contextFiles?.length) {
-      const pins = buildPinnedContext(this.projectRoot, ctx.contextFiles, manifest.permissionSummary.forbiddenPaths);
-      if (pins) prompt += '\n\n' + pins;
+    } else if (role !== 'verifier') {
+      const { forbiddenPaths } = manifest.permissionSummary;
+      if (ctx.contextFiles?.length) {
+        const pins = buildPinnedContext(this.projectRoot, ctx.contextFiles, forbiddenPaths);
+        if (pins) prompt += '\n\n' + pins;
+      }
+      if (!prev.length && (!ctx.dryRun || tokenProfile === 'balanced' || tokenProfile === 'ultra')) {
+        if (!ctx.repoBrief) {
+          const sharedRestrictions = this.projectForbiddenPaths(forbiddenPaths);
+          const brief = buildRepoBrief(this.projectRoot, run.intent, sharedRestrictions);
+          ctx.repoBrief = { text: brief.text, forbiddenPaths: sharedRestrictions };
+          if (brief.text) {
+            ctx.tokenSavings.repoMapBriefs = (ctx.tokenSavings.repoMapBriefs ?? 0) + 1;
+            ctx.tokenSavings.savedInputTokens += brief.savedTokenEstimate;
+          }
+        }
+        // Instructions can be tightened while a run waits for approval.
+        if (ctx.repoBrief.text && forbiddenPaths.every(p => ctx.repoBrief!.forbiddenPaths.includes(p))) prompt += '\n\n' + ctx.repoBrief.text;
+        const memory = readProjectMemory(this.projectRoot);
+        if (memory) prompt += '\n\nProject memory:\n' + memory;
+      }
     }
-    const step: Step = {
-      id: randomUUID(),
-      runId: id,
-      logicalKey: kind,
-      sessionStartEpoch: ctx.sessionStartEpoch ?? 0,
-      title: role,
-      description: prompt.slice(0, 2000),
-      revision: prev.length + 1,
-      kind,
-      deps: steps.length ? [steps.at(-1)!.id] : [],
-      role,
-      specialty,
-      assignedProfileId: profile.id,
-      assignedProfileName: profile.name,
-      assignedAdapter: profile.adapter,
-      assignedModel: profile.model,
-      routingReason: reason,
-      state: 'running',
-      startedAt: now()
-    };
+    step.description = prompt.slice(0, 2000);
     const attempt: Attempt = {
       id: randomUUID(),
       runId: id,
       stepId: step.id,
-      ordinal: step.revision,
+      ordinal: step.revision + relay,
       profileId: profile.id,
       adapter: profile.adapter,
       model: profile.model,
@@ -1053,12 +1121,14 @@ export class DrongoOrchestrator {
       kind,
       profileId: profile.id,
       profileName: profile.name,
+      ...(step.failoverFrom && { failoverFrom: step.failoverFrom, profile: profile.name }),
       adapter: profile.adapter,
       model: profile.model,
       revision: step.revision
     }, attempt, 'host_observed');
     let result: AttemptResult;
     try {
+      signal.throwIfAborted();
       const exec = this.options.executor ?? (ctx.dryRun ? simulate : (i: StepInput) => adapters[i.profile.adapter].runAttempt(i));
       if (!ctx.dryRun) checkLocalInference(profile, manifest.permissionSummary.localOnly);
       // Codex requires a repository even for read-only questions. No checkout or commit is needed.
@@ -1245,7 +1315,7 @@ export class DrongoOrchestrator {
       }
       const tokenProfile = ctx.tokenProfile ?? this.config.features.tokenProfile ?? 'balanced';
       const allGatesPassed = gateResults.every(g => g.passed);
-      const fastFail = (!worker.result.ok || !allGatesPassed) && (tokenProfile === 'eco' ||
+      const fastFail = (!worker.result.ok || !allGatesPassed) && (tokenProfile === 'eco' || tokenProfile === 'ultra' ||
         (tokenProfile === 'balanced' && this.config.features.fastFailOnGate === true));
       const diff = fastFail ? '' : this.trees.diff(work, sha);
       const evidence = {
@@ -1255,7 +1325,10 @@ export class DrongoOrchestrator {
         gateResults,
         diff: diff.slice(0, 80000)
       };
-      const fullPrompt = reviewInstruction + '\n' + JSON.stringify(evidence);
+      const instruction = tokenProfile === 'ultra'
+        ? 'Act as an adversarial senior reviewer checking for edge cases, regressions, missing tests, and security flaws. ' + reviewInstruction
+        : reviewInstruction;
+      const fullPrompt = instruction + '\n' + JSON.stringify(evidence);
       let review;
       if (fastFail) {
         ctx.tokenSavings.skippedVerifierCalls++;
@@ -1264,11 +1337,14 @@ export class DrongoOrchestrator {
         let prompt = fullPrompt;
         if (tokenProfile !== 'max') {
           const distilled = distillDiff(diff);
-          prompt = reviewInstruction + '\n' + JSON.stringify({ ...evidence, gateResults: compressGateResults(gateResults).summary, diff: distilled.diff });
+          prompt = instruction + '\n' + JSON.stringify({ ...evidence, gateResults: compressGateResults(gateResults).summary, diff: distilled.diff });
           ctx.tokenSavings.distilledDiffChars += distilled.savedChars;
           ctx.tokenSavings.savedInputTokens += estimateTokens(Math.max(0, fullPrompt.length - prompt.length));
         }
         review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, prompt, gateResults, signal, worker.profile));
+        if (tokenProfile === 'ultra' && differentModel(worker.profile, review.profile)) {
+          ctx.tokenSavings.crossModelReviews = (ctx.tokenSavings.crossModelReviews ?? 0) + 1;
+        }
       }
       let opinion: {
         decision?: unknown;
@@ -1303,7 +1379,7 @@ export class DrongoOrchestrator {
       };
       this.store.transaction(() => {
         if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
-        if (fastFail) {
+        if (fastFail || tokenProfile === 'ultra') {
           this.store.setContext(id, ctx);
           this.store.put('runs', { ...this.store.get('runs', id), tokenSavings: ctx.tokenSavings });
         }
@@ -1329,6 +1405,10 @@ export class DrongoOrchestrator {
           this.store.setContext(id, ctx);
           this.chat(id, 'commander', reasons);
           this.transition(current, 'succeeded');
+          this.remember(ctx, [
+            'Passed gates: ' + gateResults.map(g => g.gateId).join(', '),
+            ...filesChanged.slice(0, 6).map(f => 'Delivered ' + f.status + ' path: ' + f.path)
+          ]);
           return branch;
         });
         this.event(id, 'state.changed', { state: 'succeeded' });
@@ -1439,6 +1519,7 @@ export class DrongoOrchestrator {
     const runs = this.listRuns();
     const s: UsageSummary = {
       totalRuns: runs.length,
+      totalQuotaFailovers: runs.reduce((n, r) => n + (r.tokenSavings?.quotaFailovers ?? 0), 0),
       totalSavedTokens: runs.reduce((n, r) => n + (r.tokenSavings?.savedInputTokens ?? 0), 0),
       skippedLlmCalls: runs.reduce((n, r) => n + (r.tokenSavings?.skippedWorkerCalls ?? 0) + (r.tokenSavings?.skippedVerifierCalls ?? 0), 0),
       totalInputTokens: 0,
