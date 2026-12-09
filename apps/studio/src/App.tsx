@@ -11,6 +11,8 @@ import {
   type InstructionTreeNode,
   type RoleKind,
   type RunDetailSnapshot,
+  type RunMode,
+  type TokenProfile,
 } from '@drongo/protocol';
 import {
   Archive,
@@ -34,7 +36,7 @@ import {
   X,
 } from 'lucide-react';
 import { setCsrfToken, studioApi } from './api';
-import { createTranslator, type Locale } from './i18n';
+import { createTranslator, fmtTokens, type Locale } from './i18n';
 import { ACTIVE_RUN_STATES, mergeRunSnapshot } from './runTrace';
 import { StudioWorkspace } from './components/StudioWorkspace';
 import { TeamRosterView } from './components/TeamRosterView';
@@ -70,12 +72,6 @@ function readPref<T extends string>(
   return fallback;
 }
 
-function fmtCompactTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
-  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
-  return String(n);
-}
-
 export default function App() {
   const [locale, setLocale] = useState<Locale>(() =>
     readPref('drongo.locale', 'en', ['en', 'zh'] as const)
@@ -108,6 +104,15 @@ export default function App() {
 
   const [data, setData] = useState<BootstrapResponse | null>(null);
   const [demoMode, setDemoMode] = useState(false);
+  const [runMode, setRunMode] = useState<RunMode>('auto');
+  const [tokenProfile, setTokenProfile] = useState<TokenProfile>('balanced');
+  const [draftNumber, setDraftNumber] = useState(0);
+  const sessionId = data?.activeRun?.run.id ?? `${data?.projectId}:draft:${draftNumber}`;
+  const savedMode = data?.activeRun?.run.mode ?? 'auto';
+  const savedProfile = data?.activeRun?.run.tokenProfile ?? data?.config.features.tokenProfile ?? 'balanced';
+  useEffect(() => setRunMode(savedMode), [sessionId, savedMode]);
+  useEffect(() => setTokenProfile(savedProfile), [sessionId, savedProfile]);
+  const searchFiles = useCallback((q: string) => demoMode ? Promise.resolve([]) : studioApi.listFiles(q), [demoMode]);
   const replaySnapshot = useRef<RunDetailSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
@@ -235,6 +240,18 @@ export default function App() {
   }, []);
 
   const liveRunId = !demoMode && data?.activeRun !== replaySnapshot.current && data?.activeRun?.run.id;
+  const projectId = data?.projectId;
+  const preview = demoMode || data?.activeRun === replaySnapshot.current;
+  useEffect(() => {
+    if (drawer !== 'usage' || preview || !projectId) return;
+    let current = true;
+    void studioApi.bootstrap().then(fresh => {
+      if (current && fresh.projectId === projectId) {
+        setData(prev => prev?.projectId === projectId ? { ...prev, usageSummary: fresh.usageSummary } : prev);
+      }
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [drawer, projectId, preview]);
   const updateRun = (snap: RunDetailSnapshot) => {
     setData(prev => {
       if (!prev) return prev;
@@ -483,7 +500,7 @@ export default function App() {
       return;
     }
     const saved = await studioApi.saveConfig(next);
-    setData((prev) => (prev ? { ...prev, config: saved } : prev));
+    setData((prev) => (prev?.config === next ? { ...prev, config: saved } : prev));
     showToast(t('toastConfigSaved'));
   };
 
@@ -530,7 +547,14 @@ export default function App() {
     setData((prev) => (prev ? { ...prev, activeRun: snap } : prev));
   };
 
-  const handleSubmitIntent = async (intent: string) => {
+  const handleChangeTokenProfile = (next: TokenProfile) => {
+    setTokenProfile(next);
+    const config = { ...data.config, features: { ...data.config.features, tokenProfile: next } };
+    setData(prev => prev ? { ...prev, config } : prev);
+    if (!demoMode) void studioApi.saveConfig(config).catch(() => {});
+  };
+
+  const handleSubmitIntent = async (intent: string, opts?: { mode: RunMode; tokenProfile: TokenProfile; contextFiles: string[] }) => {
     if (busy || (data.activeRun && ACTIVE_RUN_STATES.has(data.activeRun.run.state))) return false;
     setBusy(true);
     try {
@@ -538,11 +562,16 @@ export default function App() {
         showToast(t('toastDemoLoaded'));
         return false;
       }
-      const autoApprove = data.config.features.autoApprovePlan;
+      const options = {
+        autoApprove: data.config.features.autoApprovePlan,
+        mode: opts?.mode ?? runMode,
+        tokenProfile: opts?.tokenProfile ?? tokenProfile,
+        contextFiles: opts?.contextFiles?.length ? opts.contextFiles : undefined,
+      };
       if (data.activeRun) {
-        updateRun(await studioApi.continueRun(data.activeRun.run.id, { message: intent, autoApprove }));
+        updateRun(await studioApi.continueRun(data.activeRun.run.id, { message: intent, ...options }));
       } else {
-        const snap = await studioApi.createRun({ intent, autoApprove });
+        const snap = await studioApi.createRun({ intent, ...options });
         setData(prev => prev?.projectId === data.projectId
           ? { ...prev, activeRun: prev.activeRun ?? snap, runs: [snap.run, ...prev.runs.filter(r => r.id !== snap.run.id)] }
           : prev);
@@ -601,8 +630,10 @@ export default function App() {
     }
   };
 
-  const handleNewSession = () =>
+  const handleNewSession = () => {
+    setDraftNumber(n => n + 1);
     setData(prev => prev ? { ...prev, activeRun: undefined, chatMessages: [] } : prev);
+  };
 
   const handleDeliverRun = async (
     runId: string,
@@ -965,7 +996,7 @@ export default function App() {
               onClick={() => setDrawer(drawer === 'usage' ? null : 'usage')}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <BarChart3 size={12} /> {fmtCompactTokens(totalTokens)} tok
+                <BarChart3 size={12} /> {fmtTokens(totalTokens)} tok
               </span>
               <span className="mono">${data.usageSummary.totalCostUsd.toFixed(4)}</span>
             </button>
@@ -1042,7 +1073,7 @@ export default function App() {
                 title={t('hudUsage')}
               >
                 <BarChart3 size={12} />
-                <span className="mono">{fmtCompactTokens(totalTokens)} tok</span>
+                <span className="mono">{fmtTokens(totalTokens)} tok</span>
                 <span className="hud-sep" />
                 <span className="mono">${data.usageSummary.totalCostUsd.toFixed(4)}</span>
                 {data.quotas[0] && (
@@ -1162,7 +1193,7 @@ export default function App() {
 
         <main className="stage-body">
           <StudioWorkspace
-            key={data.activeRun?.run.id ?? data.projectId}
+            key={sessionId}
             messages={data.activeRun?.messages ?? []}
             activeRun={data.activeRun}
             usageSummary={data.usageSummary}
@@ -1173,6 +1204,14 @@ export default function App() {
             showContextStrip={showContextStrip}
             inspectorOpen={inspectorOpen}
             onOpenInspector={() => setInspectorOpen(true)}
+            runMode={runMode}
+            tokenProfile={tokenProfile}
+            onChangeRunMode={setRunMode}
+            onChangeTokenProfile={handleChangeTokenProfile}
+            onSearchFiles={searchFiles}
+            onOpenTeamDrawer={() => setDrawer('team')}
+            leadAgentName={(data.config.profiles.find(p => p.id === data.config.defaultCommanderId)
+              ?? data.config.profiles.find(p => p.enabled))?.name}
             autoApprovePlan={data.config.features.autoApprovePlan}
             onToggleAutoApprove={(next) =>
               void handleSaveConfig({

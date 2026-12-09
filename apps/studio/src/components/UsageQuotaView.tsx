@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import type { QuotaWindow, UsageSummary } from '@drongo/protocol';
 import { RefreshCw } from 'lucide-react';
-import type { MessageKey } from '../i18n';
+import { fmtTokens, type MessageKey } from '../i18n';
 
 interface UsageQuotaViewProps {
   usage: UsageSummary;
@@ -66,6 +66,11 @@ export const UsageQuotaView: React.FC<UsageQuotaViewProps> = ({
             <div className="metric-label">{t('kpiTokens')}</div>
             <div className="metric-value mono">{totalTokens.toLocaleString()}</div>
             <div className="metric-sub">{t('kpiCacheHit', { pct: cacheRate })}</div>
+          </div>
+          <div className="metric-card">
+            <div className="metric-label">{t('tokensSaved')}</div>
+            <div className="metric-value mono" style={{ color: 'var(--emerald)' }}>{fmtTokens(usage.totalSavedTokens ?? 0)}</div>
+            <div className="metric-sub">{t('skippedCalls', { count: usage.skippedLlmCalls ?? 0 })}</div>
           </div>
           <div className="metric-card">
             <div className="metric-label">{t('kpiApiSpend')}</div>

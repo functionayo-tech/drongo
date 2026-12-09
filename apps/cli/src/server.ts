@@ -132,6 +132,8 @@ export async function startServer(initial: DrongoOrchestrator, port = 4318) {
         value = saveUiPreferences((await json(req)) as UiPreferences, initial.options.globalDir);
       } else if (path === '/api/models' && method === 'GET') {
         value = await o.discoverModels(url.searchParams.get('refresh') === '1');
+      } else if (path === '/api/files' && method === 'GET') {
+        value = o.listProjectFiles(url.searchParams.get('q') ?? '');
       } else if (path === '/api/quotas/refresh' && method === 'POST') {
         value = await o.refreshQuotas();
       } else if (path === '/api/projects' && method === 'POST') {

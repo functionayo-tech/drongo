@@ -1,3 +1,5 @@
+import type { TokenProfile } from './workflow.js';
+
 export type RoleKind = 'commander' | 'worker' | 'verifier';
 
 export type AdapterKind =
@@ -93,6 +95,8 @@ export interface DoctorReport {
 }
 
 export interface DrongoFeatureFlags {
+  tokenProfile?: TokenProfile;
+  fastFailOnGate?: boolean;
   quotaCockpit: boolean;
   autoApprovePlan: boolean;
   crossModelReview: boolean;

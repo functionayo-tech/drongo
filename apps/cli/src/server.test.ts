@@ -411,3 +411,39 @@ test('app starts a loopback service, owns the app window and closes the port on 
   assert.equal(existsSync(userDir), false);
   await assert.rejects(fetch(url + '/api/health'));
 });
+
+test('project file picker filters plain and Git projects before applying its limit', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'drongo-files-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const o = await DrongoOrchestrator.open(root, {
+    globalDir: join(root, '.drongo/global'), quotaProbe: { skipOpenUsage: true, codexSessionsDir: join(root, '.drongo/sessions') },
+    doctor: { platform: 'test', nodeVersion: process.version, checkedAt: '', sqliteReady: true, tools: [], warnings: [] }
+  });
+  const server = await startServer(o, 0);
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src/Picker.ts'), '');
+    writeFileSync(join(root, '.env.picker'), '');
+    writeFileSync(join(root, '.drongo/picker.json'), '');
+    writeFileSync(join(root, 'private-picker.txt'), '');
+    o.writeInstruction({ scope: 'project-shared', content: '\x60\x60\x60drongo-permissions\n{"forbiddenPaths":["private-*"]}\n\x60\x60\x60' });
+    const search = async (q: string) => {
+      const res = await fetch(server.url + '/api/files?q=' + encodeURIComponent(q));
+      assert.equal(res.status, 200);
+      return await res.json() as string[];
+    };
+    assert.deepEqual(await search('PICKER'), ['src/Picker.ts']);
+    assert.equal(spawnSync('git', ['init', '-q'], { cwd: root }).status, 0);
+    writeFileSync(join(root, '.git/picker'), '');
+    writeFileSync(join(root, '.gitignore'), 'ignored-picker.txt\n');
+    writeFileSync(join(root, 'ignored-picker.txt'), '');
+    writeFileSync(join(root, 'untracked-picker.txt'), '');
+    assert.equal(spawnSync('git', ['add', 'src/Picker.ts', '.env.picker'], { cwd: root }).status, 0);
+    assert.deepEqual((await search('picker')).sort(), ['src/Picker.ts', 'untracked-picker.txt']);
+    assert.equal(o.listProjectFiles('picker', 1).length, 1);
+    assert.deepEqual(await search('no-such-file'), []);
+  } finally {
+    await server.close();
+    await o.close();
+  }
+});

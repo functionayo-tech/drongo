@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { countRuns } from '@drongo/protocol';
-import type { AgentEvent, Attempt, BossChatMessage, DeliverySummary, PendingClarification, Run, RunDetailSnapshot, Step, Ticket, UsageRecord, Verdict } from '@drongo/protocol';
+import type { AgentEvent, Attempt, BossChatMessage, DeliverySummary, PendingClarification, Run, RunDetailSnapshot, Step, Ticket, TokenSavingsBreakdown, UsageRecord, Verdict } from '@drongo/protocol';
 import { checkedPath } from '@drongo/runtime';
 import type { GateCommand, Workspace } from '@drongo/runtime';
 import type { QuotaUsage } from '@drongo/adapters';
@@ -15,7 +15,11 @@ interface Rows {
   usage_records: UsageRecord;
   chat_messages: BossChatMessage;
 }
-export interface RunContext {
+export function emptyTokenSavings(): TokenSavingsBreakdown {
+  return { savedInputTokens: 0, skippedVerifierCalls: 0, skippedWorkerCalls: 0, deltaResumes: 0, distilledDiffChars: 0, compactedHistoryChars: 0 };
+}
+export interface RunContext extends Pick<Run, 'mode' | 'tokenProfile' | 'contextFiles'> {
+  tokenSavings: TokenSavingsBreakdown;
   work: Workspace;
   dryRun: boolean;
   gates?: GateCommand[];
@@ -134,6 +138,7 @@ export class Store {
     const row = this.db.prepare('SELECT data FROM contexts WHERE runId=?').get(id);
     if (!row) throw new Error('Missing execution context');
     const ctx: RunContext & { feedback?: string } = JSON.parse(String(row.data));
+    ctx.tokenSavings ??= emptyTokenSavings();
     if (ctx.feedback !== undefined) {
       // v0.2.1 stored user requests and verifier retry notes in the same field.
       const lastUser = this.list('chat_messages', id).findLast(m => m.role === 'user');
@@ -169,6 +174,7 @@ export class Store {
   private readSnapshot(id: string): RunDetailSnapshot {
     const run = this.get('runs', id);
     const ctx = this.context(id);
+    run.tokenSavings = ctx.tokenSavings;
     const steps = this.list('steps', id);
     const attempts = this.list('attempts', id);
     const verdicts = this.list('verdicts', id);

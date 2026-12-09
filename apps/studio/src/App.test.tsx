@@ -715,10 +715,10 @@ function sessionSnapshot(state: RunState, id = 'session-1', prompt = 'Prepare th
   };
 }
 
-async function mountSession(t: TestContext, initial: RunDetailSnapshot,
-  reply: (path: string) => RunDetailSnapshot | Promise<RunDetailSnapshot>) {
+async function mountSession(t: TestContext, initial: RunDetailSnapshot | undefined,
+  reply: (path: string) => unknown, fixture = createBootstrapFixture()) {
   const dom = await installDomGlobals();
-  const bootstrap = { ...createBootstrapFixture(), runs: [initial.run], activeRun: initial };
+  const bootstrap = { ...fixture, runs: initial ? [initial.run] : [], activeRun: initial };
   const requests: { path: string; method: string; body?: unknown }[] = [];
   t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
     if (path === '/api/bootstrap') return Response.json(bootstrap);
@@ -871,7 +871,7 @@ test('follow-up uses the same run until New session explicitly starts a fresh co
   await typeInto('.composer-box textarea', 'Add release notes');
   await act(async () => button('Send').click());
   assert.deepEqual(requests, [{ path: '/api/runs/session-1/messages', method: 'POST',
-    body: { message: 'Add release notes', autoApprove: false } }]);
+    body: { message: 'Add release notes', autoApprove: false, mode: 'auto', tokenProfile: 'balanced' } }]);
   assert.deepEqual([...document.querySelectorAll('.msg-user-pill')].map(el => el.textContent),
     ['Prepare the release', 'Add release notes']);
   await act(async () => button('New session').click());
@@ -880,9 +880,128 @@ test('follow-up uses the same run until New session explicitly starts a fresh co
   await typeInto('.composer-box textarea', 'Build a new project');
   await act(async () => button('Run').click());
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[1], { path: '/api/runs', method: 'POST', body: { intent: 'Build a new project', autoApprove: false } });
+  assert.deepEqual(requests[1], { path: '/api/runs', method: 'POST', body: {
+    intent: 'Build a new project', autoApprove: false, mode: 'auto', tokenProfile: 'balanced',
+  } });
   assert.equal(document.querySelector('.msg-user-pill')!.textContent, 'Build a new project');
   assert.equal(document.querySelectorAll('.task-row').length, 2);
+});
+
+async function fileOption(path: string) {
+  const deadline = Date.now() + 2000;
+  while (!document.querySelector('[role="option"]') && Date.now() < deadline) await flush();
+  return button(path, document.querySelector('.file-picker-popover')!);
+}
+
+test('composer sends mode, profile and pins on create and follow-up, and keeps pending choices across live updates', async t => {
+  const fixture = createBootstrapFixture();
+  fixture.config.features.tokenProfile = 'max';
+  const snapshot = sessionSnapshot('succeeded');
+  Object.assign(snapshot.run, { mode: 'chat', tokenProfile: 'eco', contextFiles: ['src/auth.ts'] });
+  const { requests, emitRunEvent } = await mountSession(t, undefined, path => {
+    if (path.startsWith('/api/files')) return ['src/app.ts', 'src/auth.ts'];
+    if (path === '/api/config') return fixture.config;
+    return snapshot;
+  }, fixture);
+  assert.equal(button('Max').getAttribute('aria-pressed'), 'true');
+  await act(async () => button('Chat').click());
+  await act(async () => button('Eco').click());
+  assert.equal(document.querySelector('.composer-bar input[type="checkbox"]'), null);
+  assert.deepEqual(requests[0], { path: '/api/config', method: 'PUT', body: {
+    ...fixture.config, features: { ...fixture.config.features, tokenProfile: 'eco' },
+  } });
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Pin file context"]')!.click());
+  const authFile = await fileOption('src/auth.ts');
+  await act(async () => authFile.click());
+  assert.match(document.querySelector('button.pinned-file-chip')!.textContent!, /src\/auth.ts/);
+  assert.ok(requests.some(r => r.path === '/api/files' && r.method === 'GET'));
+  const textarea = '.composer-box textarea';
+  await typeInto(textarea, 'Explain auth');
+  await act(async () => button('Run').click());
+  const options = { autoApprove: false, mode: 'chat', tokenProfile: 'eco', contextFiles: ['src/auth.ts'] };
+  assert.deepEqual(requests.at(-1), { path: '/api/runs', method: 'POST', body: { intent: 'Explain auth', ...options } });
+  assert.equal(document.querySelector('button.pinned-file-chip'), null);
+  assert.match(document.querySelector('.run-context-files')!.textContent!, /src\/auth.ts/);
+  await act(async () => button('Build').click());
+  await act(async () => button('Max').click());
+  await act(async () => emitRunEvent({ runId: snapshot.run.id, seq: 1, kind: 'message.final' }));
+  assert.equal(button('Build').getAttribute('aria-pressed'), 'true');
+  assert.equal(button('Max').getAttribute('aria-pressed'), 'true');
+  await act(async () => button('Chat').click());
+  await act(async () => button('Eco').click());
+  await typeInto(textarea, 'Review @src/a');
+  await fileOption('src/auth.ts');
+  assert.ok(requests.some(r => r.path === '/api/files?q=src%2Fa'));
+  const input = document.querySelector<HTMLTextAreaElement>(textarea)!;
+  for (const key of ['ArrowDown', 'ArrowUp', 'ArrowDown', 'Enter']) {
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });
+  }
+  assert.equal(input.value.trim(), 'Review');
+  assert.equal(document.querySelector('.file-picker-popover'), null);
+  await act(async () => button('Send').click());
+  assert.deepEqual(requests.at(-1), { path: '/api/runs/session-1/messages', method: 'POST',
+    body: { message: 'Review', ...options } });
+  assert.equal(document.querySelector('button.pinned-file-chip'), null);
+});
+
+test('run savings open the Usage drawer with current project totals', async t => {
+  const run = sessionSnapshot('succeeded');
+  run.run.tokenSavings = { savedInputTokens: 1800, skippedWorkerCalls: 1, skippedVerifierCalls: 2,
+    distilledDiffChars: 4200, compactedHistoryChars: 3000, deltaResumes: 4 };
+  const fixture = createBootstrapFixture();
+  await mountSession(t, run, () => run, fixture);
+  const badge = button('Saved ~1.8k tok');
+  assert.match(badge.title, /1 worker, 2 verifier.*4200 chars.*3000 chars.*4/);
+  Object.assign(fixture.usageSummary, { totalSavedTokens: 5200, skippedLlmCalls: 8 });
+  await act(async () => badge.click());
+  const metric = [...document.querySelectorAll('.drawer-panel .metric-card')].find(el =>
+    el.querySelector('.metric-label')?.textContent === 'Tokens Saved');
+  assert.equal(metric?.querySelector('.metric-value')?.textContent, '5.2k');
+  assert.equal(metric?.querySelector('.metric-sub')?.textContent, '8 skipped LLM calls');
+});
+
+test('file picker ignores late results, preserves pins on send failure, and resets on New Task', async t => {
+  let finishSlow!: (files: string[]) => void;
+  const slowResult = new Promise<string[]>(resolve => { finishSlow = resolve; });
+  let markStarted!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  await mountSession(t, undefined, path => {
+    if (path === '/api/files?q=old') { markStarted(); return slowResult; }
+    if (path === '/api/files?q=new') return ['new.ts'];
+    throw new Error('Run unavailable');
+  });
+  const textarea = '.composer-box textarea';
+  await typeInto(textarea, 'Fix @old');
+  await started;
+  await typeInto(textarea, 'Fix @new');
+  const option = await fileOption('new.ts');
+  await act(async () => finishSlow(['old.ts']));
+  assert.equal(document.querySelector('[role="listbox"]')!.textContent, 'new.ts');
+  await act(async () => option.click());
+  await act(async () => button('Run').click());
+  assert.equal(document.querySelector<HTMLTextAreaElement>(textarea)!.value.trim(), 'Fix');
+  assert.match(document.querySelector('button.pinned-file-chip')!.textContent!, /new\.ts/);
+  await act(async () => document.querySelector<HTMLButtonElement>('[title="New Task"]')!.click());
+  assert.equal(document.querySelector('button.pinned-file-chip'), null);
+  assert.equal(document.querySelector<HTMLTextAreaElement>(textarea)!.value, '');
+});
+
+test('Copy on historical and latest Commander replies writes the original Markdown', async t => {
+  const run = sessionSnapshot('succeeded');
+  const first = '**First**\n\n- one';
+  const last = '## Result\n\n`code`';
+  const user = run.messages[0];
+  run.messages.push({ ...user, id: 'c1', role: 'commander', content: first }, { ...user, id: 'u2' },
+    { ...user, id: 'c2', role: 'commander', content: last });
+  await mountSession(t, run, () => run);
+  const clipboard = t.mock.method(navigator.clipboard, 'writeText', async () => {});
+  const controls = [...document.querySelectorAll<HTMLButtonElement>('.msg-label .msg-copy-btn')];
+  assert.equal(controls.length, 2);
+  for (const control of controls) {
+    await act(async () => control.click());
+    assert.equal(control.textContent, 'Copied');
+  }
+  assert.deepEqual(clipboard.mock.calls.map(call => call.arguments[0]), [first, last]);
 });
 
 test('MarkdownContent renders GFM tables with <br>, headings, bold, code blocks, and neutralizes XSS', async t => {

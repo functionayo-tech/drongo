@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, matchesGlob } from 'node:path';
 import { countRuns, isActiveRun } from '@drongo/protocol';
 import type { AgentEvent, AgentProfile, Attempt, BootstrapResponse, ClarificationQuestion, ClarifyRunRequest, ContinueRunRequest, CreateRunRequest, DeliverRunRequest, DiscoveredModels, DoctorReport, DrongoConfig, GateCommandResult, InstructionScope, QuotaWindow, RoleKind, Run, RunDetailSnapshot, SaveInstructionRequest, Step, Ticket, UsageSummary, Verdict } from '@drongo/protocol';
@@ -9,10 +10,11 @@ import type { AttemptInput, AttemptResult, QuotaProbeOptions } from '@drongo/ada
 import { checkedPath, GateRunner, git, WorktreeManager } from '@drongo/runtime';
 import type { GateCommand, Workspace } from '@drongo/runtime';
 import { globalConfigDir, loadConfig, readConfig, roles, saveConfig } from './config.js';
+import { buildPinnedContext, classifyTaskComplexity, compactConversation, compressGateResults, distillDiff, estimateTokens, projectFilePath } from './context-budget.js';
 import { forbidden, hash, InstructionEngine } from './instructions.js';
 import { projectIdForPath } from './projects.js';
 import { route } from './router.js';
-import { isCurrentStep, Store } from './store.js';
+import { emptyTokenSavings, isCurrentStep, Store } from './store.js';
 import type { RunContext } from './store.js';
 export interface StepInput extends AttemptInput {
   role: RoleKind;
@@ -28,6 +30,25 @@ export interface OrchestratorOptions {
   gates?: GateCommand[];
 }
 const now = () => new Date().toISOString();
+const workerInstruction = 'Implement in this workspace, or return a unified git diff for host application.';
+const reviewInstruction = 'Review this candidate against the goal as amended by any user rework requirement, and check the host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.';
+function runSettings(req: Pick<CreateRunRequest, 'mode' | 'tokenProfile' | 'contextFiles'>, config: DrongoConfig, previous?: Run) {
+  const { mode = previous?.mode ?? 'auto', tokenProfile = previous?.tokenProfile ?? config.features.tokenProfile ?? 'balanced',
+    contextFiles = previous?.contextFiles ?? [] } = req;
+  if (!['auto', 'chat', 'build'].includes(mode) || !['eco', 'balanced', 'max'].includes(tokenProfile) ||
+      !Array.isArray(contextFiles) || contextFiles.length > 12 || !contextFiles.every(f => typeof f === 'string' && f.trim())) {
+    throw new Error('Invalid mode, token profile or context files');
+  }
+  return { mode, tokenProfile, contextFiles: [...new Set(contextFiles)] };
+}
+function directAnswer(text: string): string | undefined {
+  const fenced = text.trim().match(/^(`{3,}|~{3,})drongo-direct[^\S\n]*\n([\s\S]+)\n\1$/i);
+  if (fenced) return fenced[2].trim() || undefined;
+  try {
+    const body = JSON.parse(unquote(text));
+    if (body?.status === 'direct_answer' && typeof body.answer === 'string') return body.answer.trim() || undefined;
+  } catch { /* Plain Markdown plans follow the normal approval path. */ }
+}
 const inFlight: Run['state'][] = ['queued', 'planning', 'executing', 'verifying', 'integrating'];
 interface ParsedClarification {
   prose?: string;
@@ -239,6 +260,50 @@ export class DrongoOrchestrator {
   listRuns() {
     return this.store.list('runs').reverse();
   }
+  listProjectFiles(query = '', limit = 40): string[] {
+    const files: string[] = [];
+    const needle = query.toLowerCase();
+    const profiles = this.config.profiles.filter(p => p.enabled);
+    const denied = new Set(forbidden);
+    for (const profile of profiles.length ? profiles : [simulated]) {
+      for (const role of profile.roles.filter(r => r !== 'verifier')) {
+        for (const pattern of this.instructions.compile(profile, role).permissionSummary.forbiddenPaths) denied.add(pattern);
+      }
+    }
+    const forbiddenPaths = [...denied];
+    const excluded = /(?:^|\/)(?:\.git|node_modules|\.drongo|dist|release)(?:\/|$)/i;
+    const add = (name: string) => {
+      if (excluded.test(name) || !name.toLowerCase().includes(needle)) return;
+      try {
+        const path = projectFilePath(this.projectRoot, name, forbiddenPaths);
+        if (path && statSync(path.full).isFile()) files.push(path.name);
+      } catch { /* Deleted files and symlinks are not candidates. */ }
+    };
+    if (limit <= 0) return files;
+    let repository = false;
+    try { repository = git(this.projectRoot, ['rev-parse', '--is-inside-work-tree']).trim() === 'true'; } catch {
+      if (existsSync(join(this.projectRoot, '.git'))) return files;
+    }
+    if (repository) {
+      for (const name of git(this.projectRoot, ['ls-files', '--cached', '--others', '--exclude-standard', '--deduplicate', '-z']).split('\0')) {
+        if (name) add(name);
+        if (files.length >= limit) break;
+      }
+    } else {
+      const walk = (dir: string, depth: number) => {
+        let entries;
+        try { entries = readdirSync(join(this.projectRoot, dir), { withFileTypes: true }); } catch { return; }
+        for (const entry of entries) {
+          const name = dir ? dir + '/' + entry.name : entry.name;
+          if (entry.isDirectory() && depth < 4 && !excluded.test(name)) walk(name, depth + 1);
+          if (entry.isFile()) add(name);
+          if (files.length >= limit) break;
+        }
+      };
+      walk('', 0);
+    }
+    return files;
+  }
   archiveRun(id: string, archived: boolean) {
     if (typeof archived !== 'boolean') throw new Error('Invalid archive flag');
     const run = this.store.transaction(() => {
@@ -427,7 +492,7 @@ export class DrongoOrchestrator {
   // Called inside the transaction that updates the run context.
   private transition(current: Run, state: Run['state'], changes: Partial<Run> = {}) {
     const status: Ticket['status'] = state === 'succeeded' ? 'delivered' : state === 'cancelled' || state === 'failed' ? state : ['awaiting_approval', 'paused'].includes(state) ? 'waiting' : 'active';
-    const run = { ...current, ...changes, state, updatedAt: now(), version: current.version + 1 };
+    const run = { ...current, ...changes, tokenSavings: this.store.context(current.id).tokenSavings, state, updatedAt: now(), version: current.version + 1 };
     this.store.put('runs', run);
     const ticket = this.store.get('tickets', run.ticketId);
     this.store.put('tickets', { ...ticket, status, intent: run.intent, version: ticket.version + 1, updatedAt: run.updatedAt });
@@ -508,11 +573,15 @@ export class DrongoOrchestrator {
     const id = randomUUID(),
       ticketId = randomUUID(),
       createdAt = now();
-    const work = this.trees.create(id);
+    const settings = runSettings(req, this.config);
+    const chat = settings.mode === 'chat';
+    // Reserve a workspace path for a later build turn without creating a checkout for chat.
+    const work = chat ? { id, path: checkedPath(this.projectRoot, '.drongo/runtime/worktrees', id), baseSha: '', copy: true } : this.trees.create(id);
+    const tokenSavings = emptyTokenSavings();
     try {
-      const gates = this.commands(!!req.dryRun, work.path);
+      const gates = chat ? [] : this.commands(!!req.dryRun, work.path);
       const gateIds = gates.map(g => g.id);
-      if (!gateIds.length) throw new Error('At least one host gate is required');
+      if (!chat && !gateIds.length) throw new Error('At least one host gate is required');
       const body = {
         goal: req.intent,
         allowedPaths: ['**'],
@@ -537,6 +606,7 @@ export class DrongoOrchestrator {
           updatedAt: createdAt
         });
         this.store.put('runs', {
+          ...settings, tokenSavings,
           id,
           ticketId,
           title: req.intent.slice(0, 100),
@@ -554,6 +624,7 @@ export class DrongoOrchestrator {
           updatedAt: createdAt
         });
         this.store.setContext(id, {
+          ...settings, tokenSavings,
           work,
           gates,
           dryRun: !!req.dryRun,
@@ -562,7 +633,7 @@ export class DrongoOrchestrator {
         });
       });
     } catch (error) {
-      this.trees.cleanup(work);
+      if (!chat) this.trees.cleanup(work);
       throw error;
     }
     this.chat(id, 'user', req.intent);
@@ -579,8 +650,14 @@ export class DrongoOrchestrator {
     const messages = this.store.list('chat_messages', id);
     const current = messages.findLastIndex(m => m.role === 'user' && m.content === intent);
     const recent = messages.slice(Math.max(0, current - 20), Math.max(0, current));
+    const baseline = recent.map(m => m.role + ': ' + m.content).join('\n');
+    const history = (ctx.tokenProfile ?? this.config.features.tokenProfile) === 'max' && ctx.mode !== 'chat'
+      ? { text: baseline, savedChars: 0 }
+      : compactConversation(messages, intent);
+    ctx.tokenSavings.compactedHistoryChars += history.savedChars;
+    ctx.tokenSavings.savedInputTokens += estimateTokens(Math.max(0, baseline.length - history.text.length));
     return [
-      recent.length && 'Prior conversation:\n' + recent.map(m => m.role + ': ' + m.content).join('\n'),
+      history.text && 'Prior conversation:\n' + history.text,
       ctx.clarificationHistory?.length && 'Confirmed clarifications:\n' + ctx.clarificationHistory.map(a => a.question + ' — ' + a.answer).join('\n')
     ].filter(Boolean).join('\n\n');
   }
@@ -589,7 +666,7 @@ export class DrongoOrchestrator {
     const canClarify = !opts?.skipClarification && (ctx.clarificationHistory?.length ?? 0) < 6;
     const prompt = [
       this.conversation(id, intent, ctx),
-      canClarify
+      ctx.mode === 'chat' ? 'Answer the following directly in clear Markdown.\n' + intent : canClarify
         ? [
             'You are the Commander planning a task before any worker edits code.',
             'FIRST decide whether the user request has unresolved choices, multiple recommended directions, or missing key preferences that must be confirmed BEFORE dispatching workers:',
@@ -599,10 +676,38 @@ export class DrongoOrchestrator {
             'User request:\n' + intent,
           ].join('\n\n')
         : 'Write a concise Markdown implementation plan for:\n' + intent,
+      (ctx.mode ?? 'auto') === 'auto' && 'For a question, explanation, brainstorm or review needing no edits, return only a fenced drongo-direct block containing the Markdown answer. For implementation tasks, plan or clarify.',
     ].filter(Boolean).join('\n\n');
-    const plan = await this.trees.inspect(ctx.work, ctx.work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, prompt, [], signal));
+    const commander = (cwd: string) => this.attempt(id, ctx, 'commander', cwd, prompt, [], signal);
+    let plan;
+    if (ctx.mode === 'chat') {
+      const cwd = mkdtempSync(join(tmpdir(), 'drongo-chat-'));
+      try {
+        plan = await commander(cwd);
+      } finally { rmSync(cwd, { recursive: true, force: true }); }
+    } else {
+      plan = await this.trees.inspect(ctx.work, ctx.work.baseSha, commander);
+    }
     signal.throwIfAborted();
     if (!plan.result.ok) throw new Error(plan.result.text);
+    if (ctx.mode === 'chat' && !plan.result.text.trim()) throw new Error('Commander returned an empty answer');
+    const answer = ctx.mode === 'chat' ? directAnswer(plan.result.text) ?? plan.result.text : ctx.mode !== 'build' && directAnswer(plan.result.text);
+    if (answer) {
+      this.store.transaction(() => {
+        if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
+        if (ctx.mode !== 'chat' && !ctx.publishedSha) this.trees.cleanup(ctx.work);
+        ctx.tokenSavings.skippedWorkerCalls++;
+        ctx.tokenSavings.skippedVerifierCalls++;
+        // Lower bound: both skipped roles would receive their instructions and goal.
+        ctx.tokenSavings.savedInputTokens += estimateTokens(workerInstruction.length + reviewInstruction.length + 2 * intent.length);
+        ctx.ownerPid = undefined;
+        this.store.setContext(id, ctx);
+        this.chat(id, 'commander', answer);
+        this.transition(this.store.get('runs', id), 'succeeded');
+      });
+      this.event(id, 'state.changed', { state: 'succeeded' });
+      return;
+    }
     const clarification = canClarify ? (parseClarification(plan.result.text) ?? inferClarificationFromProse(plan.result.text)) : undefined;
     if (clarification) {
       const pending = {
@@ -700,8 +805,11 @@ export class DrongoOrchestrator {
         if (inFlight.includes(run.state)) throw new Error('Run is already active');
         const ctx = this.store.context(id);
         const epoch = this.advanceSession(run, ctx);
+        const settings = runSettings(req, this.config, run);
+        Object.assign(ctx, settings);
+        Object.assign(run, settings);
         ctx.publishedSha ??= ctx.delivery?.candidateSha;
-        if (run.pendingCancellation || !existsSync(ctx.work.path)) {
+        if (settings.mode !== 'chat' && (run.pendingCancellation || !existsSync(ctx.work.path))) {
           // A cancelled executor may still be writing to its checkout.
           fresh = this.trees.create(id + '-turn-' + epoch);
           if (ctx.publishedSha && fresh.copy) {
@@ -710,8 +818,15 @@ export class DrongoOrchestrator {
           }
           ctx.work = fresh;
         }
-        ctx.work = this.trees.rewind(ctx.work, ctx.publishedSha);
-        ctx.work.baseSha = ctx.publishedSha ?? ctx.work.baseSha;
+        if (settings.mode !== 'chat') {
+          ctx.work = this.trees.rewind(ctx.work, ctx.publishedSha);
+          ctx.work.baseSha = ctx.publishedSha ?? ctx.work.baseSha;
+          if (!ctx.gates?.length) {
+            ctx.gates = this.commands(ctx.dryRun, ctx.work.path);
+            if (!ctx.gates.length) throw new Error('At least one host gate is required');
+          }
+        }
+        run.mandate.gateIds = settings.mode === 'chat' ? [] : ctx.gates!.map(g => g.id);
         ctx.plan = undefined;
         ctx.pendingClarification = undefined;
         ctx.pendingAutoApprove = undefined;
@@ -771,7 +886,7 @@ export class DrongoOrchestrator {
       const ticket = this.store.get('tickets', run.ticketId);
       const updatedAt = now();
       context.publishedSha ??= context.delivery?.candidateSha;
-      context.work = this.trees.rewind(context.work, revision?.candidateSha ?? (context.publishedSha ? run.baseSha : undefined));
+      if (context.mode !== 'chat') context.work = this.trees.rewind(context.work, revision?.candidateSha ?? (context.publishedSha ? run.baseSha : undefined));
       const epoch = this.advanceSession(run, context);
       context.pendingClarification = undefined;
       context.pendingAutoApprove = undefined;
@@ -808,12 +923,12 @@ export class DrongoOrchestrator {
   approveRun(id: string) {
     const run = this.store.get('runs', id);
     if (!['awaiting_approval', 'paused'].includes(run.state)) throw new Error('Run is not awaiting approval');
-    this.state(id, 'executing', {}, { from: ['awaiting_approval', 'paused'], update: context => {
+    this.state(id, run.mode === 'chat' ? 'planning' : 'executing', {}, { from: ['awaiting_approval', 'paused'], update: context => {
       if (context.pendingClarification) throw new Error('Clarification is pending');
       context.ownerPid = process.pid;
     } });
     const ctx = this.store.context(id);
-    this.launch(id, signal => this.execute(id, ctx, signal));
+    this.launch(id, signal => ctx.mode === 'chat' ? this.plan(id, run.intent, false, signal) : this.execute(id, ctx, signal));
     return this.getRun(id);
   }
   cancelRun(id: string) {
@@ -853,17 +968,40 @@ export class DrongoOrchestrator {
     signal.throwIfAborted();
     const run = this.store.get('runs', id);
     const specialty = role === 'commander' ? 'architecture' : role === 'verifier' ? 'tests' : /frontend|界面|页面/i.test(run.intent) ? 'frontend' : /docs|文档/i.test(run.intent) ? 'docs' : 'backend';
-    const {
+    const complexity = classifyTaskComplexity(run.intent, ctx.contextFiles);
+    const tokenProfile = ctx.tokenProfile ?? this.config.features.tokenProfile ?? 'balanced';
+    let {
       profile,
       reason
     } = ctx.dryRun && !this.config.profiles.length ? {
       profile: simulated,
       reason: 'Dry-run simulation'
-    } : route(this.config, role, specialty, worker);
+    } : route(this.config, role, specialty, worker, { quotas: this.getQuotas(), complexity, tokenProfile });
+    if (role !== 'commander' && tokenProfile !== 'max' && ['high', 'xhigh', 'max'].includes(profile.reasoningEffort ?? '')) {
+      if (complexity === 'trivial') profile = { ...profile, reasoningEffort: 'low' };
+      else if (complexity === 'standard' && tokenProfile === 'eco') profile = { ...profile, reasoningEffort: 'medium' };
+    }
     const manifest = this.instructions.compile(profile, role, run.mandate);
     const kind = role === 'commander' ? 'plan' : role === 'verifier' ? 'verify' : 'work';
     const steps = this.store.list('steps', id).filter(s => isCurrentStep(s, ctx)),
       prev = steps.filter(s => s.kind === kind);
+    const workerSteps = new Set(prev.map(s => s.id));
+    const previous = role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter)
+      ? this.store.list('attempts', id).findLast(a => workerSteps.has(a.stepId))
+      : undefined;
+    const sessionRef = previous?.profileId === profile.id && previous.model === profile.model &&
+      previous.adapter === profile.adapter && previous.workspacePath === cwd ? previous.sessionRef : undefined;
+    if (sessionRef && tokenProfile !== 'max' && (ctx.userFeedback || ctx.verifierFeedback)) {
+      const feedback = ctx.verifierFeedback;
+      const delta = ['Revise the candidate in this workspace.', ctx.userFeedback && 'User rework requirement: ' + ctx.userFeedback,
+        feedback && 'Verifier retry feedback: ' + (feedback.length > 2000 ? feedback.slice(0, 500) + '\n…\n' + feedback.slice(-1500) : feedback)].filter(Boolean).join('\n\n');
+      ctx.tokenSavings.deltaResumes++;
+      ctx.tokenSavings.savedInputTokens += estimateTokens(Math.max(0, prompt.length - delta.length));
+      prompt = delta;
+    } else if (role !== 'verifier' && ctx.contextFiles?.length) {
+      const pins = buildPinnedContext(this.projectRoot, ctx.contextFiles, manifest.permissionSummary.forbiddenPaths);
+      if (pins) prompt += '\n\n' + pins;
+    }
     const step: Step = {
       id: randomUUID(),
       runId: id,
@@ -899,8 +1037,10 @@ export class DrongoOrchestrator {
     };
     this.store.transaction(() => {
       if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
+      this.store.setContext(id, ctx);
       this.store.put('runs', {
         ...run,
+        tokenSavings: ctx.tokenSavings,
         leaseEpoch: attempt.leaseEpoch,
         version: run.version + 1,
         updatedAt: now()
@@ -921,7 +1061,10 @@ export class DrongoOrchestrator {
     try {
       const exec = this.options.executor ?? (ctx.dryRun ? simulate : (i: StepInput) => adapters[i.profile.adapter].runAttempt(i));
       if (!ctx.dryRun) checkLocalInference(profile, manifest.permissionSummary.localOnly);
-      if (!ctx.dryRun && profile.adapter === 'openai-http') {
+      // Codex requires a repository even for read-only questions. No checkout or commit is needed.
+      if (ctx.mode === 'chat' && !ctx.dryRun && profile.adapter === 'codex') git(cwd, ['init', '-q']);
+      if (!ctx.dryRun && ctx.mode !== 'chat' && !ctx.contextFiles?.length && profile.adapter === 'openai-http' &&
+          (role !== 'verifier' || tokenProfile === 'max')) {
         const files = git(cwd, ['ls-files', '-z']).split('\0').filter(Boolean);
         let sample = '';
         for (const file of files) {
@@ -936,7 +1079,6 @@ export class DrongoOrchestrator {
         }
         prompt += '\nRepository excerpts:\n' + sample;
       }
-      const previous = role === 'worker' && ['codex', 'claude', 'gemini', 'opencode'].includes(profile.adapter) ? this.store.list('attempts', id).findLast(a => a.leaseEpoch >= (ctx.sessionStartEpoch ?? 0) && a.profileId === profile.id && a.workspacePath === cwd && !!a.sessionRef) : undefined;
       result = await exec({
         profile,
         role,
@@ -946,7 +1088,7 @@ export class DrongoOrchestrator {
         instructions: manifest.effectivePrompt,
         signal,
         gateResults: gates,
-        sessionRef: previous?.sessionRef,
+        sessionRef,
         onEvent: e => {
           if (!signal.aborted) this.event(id, e.kind, {
             summary: e.text,
@@ -1022,7 +1164,7 @@ export class DrongoOrchestrator {
       const run = this.state(id, 'executing', {}, { session: ctx });
       const task = [run.intent, this.conversation(id, run.intent, ctx), ctx.plan, ctx.userFeedback && 'User rework requirement: ' + ctx.userFeedback,
         ctx.verifierFeedback && 'Verifier retry feedback: ' + ctx.verifierFeedback,
-        'Implement in this workspace, or return a unified git diff for host application.'].filter(Boolean).join('\n\n');
+        workerInstruction].filter(Boolean).join('\n\n');
       const worker = await this.attempt(id, ctx, 'worker', work.path, task, [], signal);
       const patch = unquote(worker.result.text);
       if (worker.result.ok && /^(diff --git |--- )/.test(patch)) {
@@ -1101,29 +1243,51 @@ export class DrongoOrchestrator {
           state: gateStep.state,
         }, undefined, 'host_observed', gateStep.id);
       }
-      const diff = this.trees.diff(work, sha);
-      const review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, 'Review this candidate against the goal as amended by any user rework requirement, and check the host gates. Return only JSON {"decision":"PASS or REJECT","summary":"reason"}.\n' + JSON.stringify({
+      const tokenProfile = ctx.tokenProfile ?? this.config.features.tokenProfile ?? 'balanced';
+      const allGatesPassed = gateResults.every(g => g.passed);
+      const fastFail = (!worker.result.ok || !allGatesPassed) && (tokenProfile === 'eco' ||
+        (tokenProfile === 'balanced' && this.config.features.fastFailOnGate === true));
+      const diff = fastFail ? '' : this.trees.diff(work, sha);
+      const evidence = {
         goal: run.intent,
         reworkRequirement: ctx.userFeedback,
         workerOk: worker.result.ok,
         gateResults,
         diff: diff.slice(0, 80000)
-      }), gateResults, signal, worker.profile));
+      };
+      const fullPrompt = reviewInstruction + '\n' + JSON.stringify(evidence);
+      let review;
+      if (fastFail) {
+        ctx.tokenSavings.skippedVerifierCalls++;
+        ctx.tokenSavings.savedInputTokens += estimateTokens(fullPrompt.length);
+      } else {
+        let prompt = fullPrompt;
+        if (tokenProfile !== 'max') {
+          const distilled = distillDiff(diff);
+          prompt = reviewInstruction + '\n' + JSON.stringify({ ...evidence, gateResults: compressGateResults(gateResults).summary, diff: distilled.diff });
+          ctx.tokenSavings.distilledDiffChars += distilled.savedChars;
+          ctx.tokenSavings.savedInputTokens += estimateTokens(Math.max(0, fullPrompt.length - prompt.length));
+        }
+        review = await this.trees.inspect(work, sha, cwd => this.attempt(id, ctx, 'verifier', cwd, prompt, gateResults, signal, worker.profile));
+      }
       let opinion: {
         decision?: unknown;
         summary?: unknown;
       } = {};
       try {
-        opinion = JSON.parse(unquote(review.result.text)) ?? {};
+        if (review) opinion = JSON.parse(unquote(review.result.text)) ?? {};
       } catch {/* Invalid evidence fails closed. */}
-      const pass = worker.result.ok && review.result.ok && gateResults.every(g => g.passed) && opinion.decision === 'PASS';
-      const reasons = [!worker.result.ok && worker.result.text, ...gateResults.filter(g => !g.passed).map(g => g.command + '\n' + g.outputSnippet), typeof opinion.summary === 'string' ? opinion.summary : review.result.text].filter(Boolean).join('\n');
+      const pass = worker.result.ok && allGatesPassed && review?.result.ok && opinion.decision === 'PASS';
+      const failed = gateResults.filter(g => !g.passed);
+      const feedback = tokenProfile === 'max' ? failed : compressGateResults(failed).summary;
+      const reasons = [!worker.result.ok && worker.result.text, ...feedback.map(g => g.command + '\n' + g.outputSnippet),
+        typeof opinion.summary === 'string' ? opinion.summary : review?.result.text ?? 'Host rejected the candidate'].filter(Boolean).join('\n');
       const verdict: Verdict = {
         id: randomUUID(),
         runId: id,
-        stepId: review.attempt.stepId,
-        attemptId: review.attempt.id,
-        reviewerProfileId: review.profile.id,
+        stepId: review?.attempt.stepId ?? gateStep.id,
+        attemptId: review?.attempt.id ?? worker.attempt.id,
+        reviewerProfileId: review?.profile.id ?? 'host-gate-fast-fail',
         candidateSha: sha,
         baseSha: work.baseSha,
         mandateHash: run.mandate.hash,
@@ -1137,13 +1301,20 @@ export class DrongoOrchestrator {
         gateResults,
         createdAt: now()
       };
-      this.store.put('verdicts', verdict);
+      this.store.transaction(() => {
+        if (this.stopped(id, ctx.sessionStartEpoch)) throw new Error('Run cancelled');
+        if (fastFail) {
+          this.store.setContext(id, ctx);
+          this.store.put('runs', { ...this.store.get('runs', id), tokenSavings: ctx.tokenSavings });
+        }
+        this.store.put('verdicts', verdict);
+      });
       this.event(id, 'verdict.recorded', {
         decision: verdict.decision,
         candidateSha: sha,
         summary: reasons,
         gateBundleHash: hash(JSON.stringify(gateResults))
-      }, review.attempt);
+      }, review?.attempt, 'host_observed', verdict.stepId);
       if (pass) {
         this.state(id, 'integrating', {}, { session: ctx });
         signal.throwIfAborted();
@@ -1265,8 +1436,11 @@ export class DrongoOrchestrator {
       costUsd: 0,
       runs: 0
     });
+    const runs = this.listRuns();
     const s: UsageSummary = {
-      totalRuns: this.listRuns().length,
+      totalRuns: runs.length,
+      totalSavedTokens: runs.reduce((n, r) => n + (r.tokenSavings?.savedInputTokens ?? 0), 0),
+      skippedLlmCalls: runs.reduce((n, r) => n + (r.tokenSavings?.skippedWorkerCalls ?? 0) + (r.tokenSavings?.skippedVerifierCalls ?? 0), 0),
       totalInputTokens: 0,
       totalOutputTokens: 0,
       totalCacheReadTokens: 0,

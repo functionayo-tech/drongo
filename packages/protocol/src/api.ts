@@ -18,6 +18,8 @@ import type {
   DeliverySummary,
   PendingClarification,
   Run,
+  RunMode,
+  TokenProfile,
   Step,
   Verdict,
 } from './workflow.js';
@@ -85,6 +87,9 @@ export interface BootstrapResponse {
 }
 
 export interface CreateRunRequest {
+  mode?: RunMode;
+  tokenProfile?: TokenProfile;
+  contextFiles?: string[];
   intent: string;
   autoApprove?: boolean;
   dryRun?: boolean;
@@ -103,6 +108,9 @@ export interface ClarifyRunRequest {
 }
 
 export interface ContinueRunRequest {
+  mode?: RunMode;
+  tokenProfile?: TokenProfile;
+  contextFiles?: string[];
   message: string;
   autoApprove?: boolean;
 }

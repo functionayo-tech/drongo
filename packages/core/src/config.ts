@@ -49,6 +49,7 @@ export function recommendConfig(root: string, doctor: DoctorReport): DrongoConfi
     defaultCommanderId: profiles[0]?.id,
     defaultVerifierId: (profiles[1] ?? profiles[0])?.id,
     features: {
+      tokenProfile: 'balanced',
       quotaCockpit: true,
       autoApprovePlan: false,
       crossModelReview: profiles.length > 1,
@@ -59,7 +60,9 @@ export function recommendConfig(root: string, doctor: DoctorReport): DrongoConfi
 export function validateConfig(c: DrongoConfig) {
   const flags = ['quotaCockpit', 'autoApprovePlan', 'crossModelReview', 'magpieBridge'] as const;
   if (!c || c.version !== 1 || typeof c.projectName !== 'string' || !Array.isArray(c.profiles) ||
-      !flags.every(k => typeof c.features?.[k] === 'boolean')) {
+      !flags.every(k => typeof c.features?.[k] === 'boolean') ||
+      (c.features.tokenProfile !== undefined && !['eco', 'balanced', 'max'].includes(c.features.tokenProfile)) ||
+      (c.features.fastFailOnGate !== undefined && typeof c.features.fastFailOnGate !== 'boolean')) {
     throw new Error('Invalid project configuration');
   }
   const ids = new Set<string>();

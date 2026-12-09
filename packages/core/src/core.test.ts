@@ -1,16 +1,16 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DoctorReport } from '@drongo/protocol';
+import type { BossChatMessage, DoctorReport, QuotaWindow } from '@drongo/protocol';
 import { git } from '@drongo/runtime';
 import { adapters, type AttemptInput } from '@drongo/adapters';
-import { DrongoOrchestrator, InstructionEngine, recommendConfig, route, Store } from './index.js';
+import { buildPinnedContext, classifyTaskComplexity, compactConversation, compressGateResults, distillDiff, DrongoOrchestrator, estimateTokens, forbidden, InstructionEngine, recommendConfig, route, Store } from './index.js';
 const doctor: DoctorReport = {
   checkedAt: 'now',
   platform: 'test',
@@ -873,4 +873,281 @@ test('Commander hybrid Markdown + drongo-clarification and prose-table fallback 
   );
   assert.equal(paused2.pendingClarification?.questions[0].options[0].description, 'Cosmic / HeavenMS');
   assert.match(paused2.messages.find(m => m.role === 'commander')?.content ?? '', /冒险岛怀旧私服/);
+});
+
+test('budget helpers preserve source hunks, recent conversation and failing gate evidence', () => {
+  const section = (path: string, body: string) => 'diff --git a/' + path + ' b/' + path + '\n--- a/' + path + '\n+++ b/' + path + '\n@@ -1 +1 @@\n' + body;
+  const source = section('src/main.ts', '-old\n+fixed\n');
+  const lock = section('package-lock.json', '+dependency\n'.repeat(80) + '-old\n');
+  const dist = section('dist/app.js', '+compiled\n'.repeat(80));
+  const raw = lock + source + dist;
+  const compressed = distillDiff(raw);
+  assert.deepEqual(compressed.omittedFiles, ['package-lock.json', 'dist/app.js']);
+  assert.ok(compressed.diff.includes(source));
+  assert.match(compressed.diff, /\[omitted generated\/lockfile diff: package-lock.json \(\+80\/-1 lines\)\]/);
+  assert.doesNotMatch(compressed.diff, /compiled|dependency/);
+  assert.equal(compressed.savedChars, raw.length - compressed.diff.length);
+  const large = source + '@@ -2 +2 @@\n+' + 'x'.repeat(1000);
+  const limited = distillDiff(large, 220);
+  assert.ok(limited.diff.length <= 220 && limited.diff.includes(source));
+  assert.match(limited.diff, /File stats:[\s\S]*diff truncated/);
+  assert.doesNotMatch(limited.diff, /@@ -2/);
+  assert.equal(limited.savedChars, large.length - limited.diff.length);
+
+  const prior: BossChatMessage[] = Array.from({ length: 8 }, (_, i) => ({
+    id: String(i), createdAt: '', role: i % 2 ? 'commander' : 'user',
+    content: i < 4 ? 'old ' + i + '\n' + 'detailed context '.repeat(80) : 'recent ' + i + '\nsecond line'
+  }));
+  const messages = [...prior, { ...prior[0], content: 'current request' }];
+  const history = compactConversation(messages, 'current request', 800);
+  assert.ok(history.text.length <= 800);
+  for (const msg of prior.slice(-4)) assert.ok(history.text.includes(msg.role + ': ' + msg.content));
+  assert.match(history.text, /- commander: old 3/);
+  assert.doesNotMatch(history.text, /current request/);
+  assert.equal(history.savedChars, prior.map(m => m.role + ': ' + m.content).join('\n').length - history.text.length);
+
+  const gate = { gateId: 'test', passed: true, durationMs: 12, command: 'npm test', exitCode: 0, outputSnippet: 'passing log\n'.repeat(1000) };
+  const results = [gate, { ...gate, passed: false, exitCode: 1, outputSnippet: gate.outputSnippet + '\x1b[31mError at parser.ts:2\x1b[0m' }];
+  const gates = compressGateResults(results);
+  assert.deepEqual(gates.summary[0], { gateId: 'test', passed: true, durationMs: 12 });
+  const tail = gates.summary[1].outputSnippet!;
+  assert.ok(tail.length <= 1500 && tail.endsWith('Error at parser.ts:2'));
+  assert.ok(!tail.includes('\x1b'));
+  assert.equal(gates.savedChars, JSON.stringify(results).length - JSON.stringify(gates.summary).length);
+  const noisy = compressGateResults([{ ...gate, passed: false, outputSnippet: 'Assertion failed at parser.ts:2\n' + gate.outputSnippet }]);
+  assert.match(noisy.summary[0].outputSnippet!, /parser.ts:2/);
+  assert.equal(estimateTokens(5), 2);
+});
+
+test('complexity and live quota scores honor boundaries and configured pools', t => {
+  assert.equal(classifyTaskComplexity('Fix a typo in README', ['a', 'b']), 'trivial');
+  assert.equal(classifyTaskComplexity('Fix a typo in README', ['a', 'b', 'c']), 'standard');
+  assert.equal(classifyTaskComplexity('Document database migration'), 'complex');
+  assert.equal(classifyTaskComplexity('fix', Array(5).fill('a')), 'complex');
+  assert.equal(classifyTaskComplexity('x'.repeat(601)), 'complex');
+  assert.equal(classifyTaskComplexity('Add a search endpoint'), 'standard');
+  const c = recommendConfig(project(t), doctor);
+  const a = { ...c.profiles[0], id: 'a', poolId: 'first', costTier: 'subscription' as const };
+  const b = { ...a, id: 'b', poolId: 'second', costTier: 'low' as const };
+  c.profiles = [a, b];
+  const quota: QuotaWindow = { id: 'weekly', poolId: 'first', provider: 'fixture', label: '', windowKind: 'weekly',
+    unit: 'percent', observedAt: new Date().toISOString(), source: 'fixture', confidence: 'exact', remainingPct: 5 };
+  assert.equal(route(c, 'worker').profile.id, 'a');
+  assert.equal(route(c, 'worker', undefined, undefined, { quotas: [quota] }).profile.id, 'b');
+  for (const ignored of [{ ...quota, stale: true }, { ...quota, resetsAt: '2000-01-01' }, { ...quota, remainingPct: 20 }]) {
+    assert.equal(route(c, 'worker', undefined, undefined, { quotas: [ignored] }).profile.id, 'a');
+  }
+  assert.match(route(c, 'worker', undefined, undefined, { tokenProfile: 'eco' }).reason, /economy=/);
+});
+
+test('instruction preview retains empty layers while the prompt keeps static content before the mandate', t => {
+  const root = project(t), engine = new InstructionEngine(root, join(root, 'global'));
+  engine.write({ scope: 'project-shared', content: 'Project policy' });
+  engine.write({ scope: 'project-role', key: 'worker', content: ' \n\t' });
+  const manifest = engine.compile(recommendConfig(root, doctor).profiles[0], 'worker');
+  assert.equal(manifest.layers.length, 6);
+  assert.match(manifest.effectivePrompt, /Project policy[\s\S]*## Runtime Mandate/);
+  assert.doesNotMatch(manifest.effectivePrompt, /## project-role/);
+});
+
+test('pins enforce text and path limits, including directory links', t => {
+  const root = project(t), outside = project(t);
+  writeFileSync(join(root, 'plain.txt'), 'abcdef\n'.repeat(2000));
+  writeFileSync(join(root, 'binary'), Buffer.from([0, 1, 2]));
+  writeFileSync(join(root, '.env'), 'secret');
+  writeFileSync(join(outside, 'key'), 'secret');
+  symlinkSync(outside, join(root, 'linked'), 'junction');
+  const pins = buildPinnedContext(root, ['linked/key', '../key', '.env', 'binary', 'missing', 'plain.txt'], forbidden, 200);
+  assert.match(pins, /^Pinned context files:\n--- plain.txt ---\nabcdef/);
+  assert.equal(pins.length, 200);
+  assert.doesNotMatch(pins, /secret|binary|missing/);
+  assert.ok(buildPinnedContext(root, ['plain.txt'], forbidden).length < 8100);
+});
+
+test('chat answers without worktrees, persists settings and savings and can continue as a build', async t => {
+  const root = project(t);
+  const roles: string[] = [];
+  writeFileSync(join(root, 'notes.txt'), 'pinned note');
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => {
+    roles.push(i.role);
+    if (i.run.mode === 'chat') {
+      assert.match(i.prompt, /pinned note/);
+      if (i.run.intent === 'Follow up') assert.match(i.prompt, /commander: ## Answer/);
+      writeFileSync(join(i.cwd, 'scratch.txt'), 'private');
+      return { ok: true, text: '## Answer\n\nUse the queue.' };
+    }
+    return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"OK"}' : 'Plan: implement' };
+  } });
+  const create = t.mock.method(o.trees, 'create');
+  assert.throws(() => o.createRun({ intent: 'q', contextFiles: Array(13).fill('file') }), /context files/);
+  const first = await o.dispatch({ intent: 'How does it work?', mode: 'chat', contextFiles: ['notes.txt'] });
+  assert.equal(create.mock.callCount(), 0);
+  assert.deepEqual(roles, ['commander']);
+  assert.deepEqual(first.steps.map(s => s.kind), ['plan']);
+  assert.equal(first.run.state, 'succeeded', first.run.error);
+  assert.equal(first.messages.at(-1)?.content, '## Answer\n\nUse the queue.');
+  assert.equal(first.run.tokenProfile, 'balanced');
+  assert.equal(first.run.tokenSavings?.skippedWorkerCalls, 1);
+  assert.equal(first.run.tokenSavings?.skippedVerifierCalls, 1);
+  assert.ok(first.run.tokenSavings!.savedInputTokens > 0);
+  assert.equal(o.getUsageSummary().totalSavedTokens, first.run.tokenSavings!.savedInputTokens);
+  assert.equal(o.getUsageSummary().skippedLlmCalls, 2);
+  assert.equal(existsSync(join(root, 'scratch.txt')), false);
+  o.continueRun(first.run.id, { message: 'Follow up' });
+  const next = await o.waitForRun(first.run.id);
+  assert.equal(next.run.state, 'succeeded', next.run.error);
+  assert.equal(next.run.mode, 'chat');
+  assert.deepEqual(next.run.contextFiles, ['notes.txt']);
+  assert.equal(create.mock.callCount(), 0);
+  o.continueRun(first.run.id, { message: 'Implement it', mode: 'build', tokenProfile: 'eco', contextFiles: [], autoApprove: true });
+  const built = await o.waitForRun(first.run.id);
+  assert.equal(built.run.state, 'succeeded', built.run.error);
+  assert.ok(built.delivery?.gatePassed);
+  assert.equal(built.run.tokenProfile, 'eco');
+  assert.deepEqual(built.run.contextFiles, []);
+  assert.deepEqual(roles, ['commander', 'commander', 'commander', 'worker', 'verifier']);
+  assert.deepEqual(built.run.tokenSavings, o.store.context(first.run.id).tokenSavings);
+});
+
+test('auto recognizes explicit fenced and JSON answers while build treats them as plans', async t => {
+  const root = project(t);
+  const answer = 'A queue preserves **order**.';
+  const texts = ['~~~drongo-direct\n' + answer + '\n~~~', JSON.stringify({ status: 'direct_answer', answer })];
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => ({
+    ok: true, text: texts[Number(i.run.intent)]
+  }) });
+  for (const intent of ['0', '1']) {
+    const s = await o.dispatch({ intent, dryRun: true });
+    assert.equal(s.run.state, 'succeeded', s.run.error);
+    assert.deepEqual(s.attempts.map(a => a.stepId), [s.steps[0].id]);
+    assert.equal(s.messages.at(-1)?.content, answer);
+    assert.equal(s.run.tokenSavings?.skippedWorkerCalls, 1);
+  }
+  assert.equal((await o.dispatch({ intent: '0', mode: 'build', dryRun: true })).run.state, 'awaiting_approval');
+});
+
+test('Eco skips only the failed host review and resumes workers with both feedback deltas', async t => {
+  const totals: number[] = [];
+  const requirement = 'Keep the revised label accessible';
+  for (const profile of ['max', 'eco'] as const) {
+    const root = project(t);
+    writeFileSync(join(root, 'notes.txt'), 'The visible label is Save.');
+    writeFileSync(join(root, '.env'), 'SENSITIVE_KEY');
+    git(root, ['init', '-q']);
+    writeFileSync(join(root, '.git/private'), 'SENSITIVE_KEY');
+    git(root, ['add', 'notes.txt']);
+    git(root, ['commit', '-qm', 'baseline']);
+    const workers: string[] = [];
+    const reviews: number[] = [];
+    let input = 0;
+    const plan = 'Update the settings button label, preserve keyboard navigation and verify the rendered label.\n' +
+      'Inspect the existing template and tests before changing any user-facing text.';
+    await using o = await DrongoOrchestrator.open(root, {
+      ...workflowFixture(t, root),
+      gates: [{ id: 'label', command: process.execPath, args: ['-e',
+        'const ok=require("fs").readFileSync("label.txt","utf8") === "Save"; console.log(ok ? "PASS settings label" : "Expected Save"); process.exit(ok ? 0 : 1)'] }],
+      executor: async i => {
+        input += estimateTokens(i.prompt.length + (i.instructions?.length ?? 0));
+        assert.doesNotMatch(i.prompt, /SENSITIVE_KEY|--- \.env|--- \.git\//);
+        if (i.role === 'commander') {
+          assert.match(i.prompt, /The visible label is Save/);
+          assert.equal(i.profile.reasoningEffort, 'high');
+          return { ok: true, text: plan };
+        }
+        assert.equal(i.profile.reasoningEffort, profile === 'eco' ? 'medium' : 'high');
+        if (i.role === 'worker') {
+          workers.push(i.prompt);
+          if (workers.length === 1) assert.match(i.prompt, /The visible label is Save/);
+          else assert.equal(i.sessionRef, 'label-session');
+          writeFileSync(join(i.cwd, 'label.txt'), workers.length === 1 ? 'Wrong' : 'Save');
+          mkdirSync(join(i.cwd, 'dist'), { recursive: true });
+          writeFileSync(join(i.cwd, 'dist/labels.js'), 'export const labels = ' + JSON.stringify(
+            Array.from({ length: 36 }, (_, n) => ({ id: n, text: 'Save settings' }))) + ';\n');
+          return { ok: true, text: 'Updated label', sessionRef: 'label-session' };
+        }
+        reviews.push(workers.length);
+        if (profile === 'eco') assert.doesNotMatch(i.prompt, /export const labels|PASS settings label/);
+        return { ok: true, text: '{"decision":"PASS","summary":"Checked label"}' };
+      }
+    });
+    o.saveConfig({ ...o.config, profiles: o.config.profiles.map(p => ({ ...p, reasoningEffort: 'high' })) });
+    const first = await o.dispatch({ intent: 'Change button text to Save', mode: 'build', tokenProfile: profile,
+      contextFiles: ['notes.txt', '.env', '.git/private'], autoApprove: true });
+    assert.equal(first.run.state, 'succeeded', first.run.error);
+    assert.deepEqual(first.verdicts.map(v => v.decision), ['REJECT', 'PASS']);
+    assert.equal(first.verdicts[0].gateResults[0].passed, false);
+    if (profile === 'eco') {
+      assert.deepEqual(first.steps.map(s => s.kind), ['plan', 'work', 'gate', 'work', 'gate', 'verify']);
+      assert.equal(first.verdicts[0].reviewerProfileId, 'host-gate-fast-fail');
+      assert.equal(first.verdicts[0].stepId, first.steps[2].id);
+      assert.ok(first.run.tokenSavings!.savedInputTokens > 0);
+      assert.equal(first.run.tokenSavings!.skippedVerifierCalls, 1);
+      assert.doesNotMatch(workers[1], /Inspect the existing template|Pinned context files/);
+      assert.match(workers[1], /Expected Save/);
+    }
+    o.deliverRun(first.run.id, { action: 'rework', feedback: requirement });
+    const revised = await o.waitForRun(first.run.id);
+    assert.equal(revised.run.state, 'succeeded', revised.run.error);
+    assert.ok(workers[2].includes(requirement));
+    assert.deepEqual(reviews, profile === 'eco' ? [2, 3] : [1, 2, 3]);
+    if (profile === 'eco') {
+      assert.ok(workers[2].length < workers[0].length / 2);
+      assert.equal(revised.run.tokenSavings!.deltaResumes, 2);
+      assert.ok(revised.run.tokenSavings!.distilledDiffChars > 0);
+      assert.equal(o.getUsageSummary().skippedLlmCalls, 1);
+    }
+    totals.push(input);
+  }
+  const [baseline, eco] = totals;
+  t.diagnostic('Repair + user rework, estimated input tokens (full system and task prompts): Max ' + baseline + ', Eco ' + eco +
+    ', reduction ' + ((1 - eco / baseline) * 100).toFixed(1) + '%');
+  assert.ok(eco <= baseline * 0.6, 'Expected at least a 40% reduction on this fixture');
+});
+
+test('balanced session retries keep the active user requirement alongside verifier feedback', async t => {
+  const root = project(t);
+  const prompts: string[] = [];
+  const requirement = 'Use the supplied title';
+  const feedback = 'Preserve the final period';
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => {
+    if (i.role === 'commander') return { ok: true, text: 'Original plan: update the title.' };
+    assert.equal(i.profile.reasoningEffort, 'low');
+    if (i.role === 'worker') {
+      prompts.push(i.prompt);
+      if (prompts.length > 1) assert.equal(i.sessionRef, 'title-session');
+      return { ok: true, text: 'Updated', sessionRef: 'title-session' };
+    }
+    if (prompts.length > 1) assert.match(i.prompt, /Use the supplied title/);
+    return { ok: true, text: JSON.stringify({ decision: prompts.length === 2 ? 'REJECT' : 'PASS', summary: feedback }) };
+  } });
+  o.saveConfig({ ...o.config, profiles: o.config.profiles.map(p => ({ ...p, reasoningEffort: 'xhigh' })) });
+  const original = await o.dispatch({ intent: 'Change button text', autoApprove: true, dryRun: true });
+  o.deliverRun(original.run.id, { action: 'rework', feedback: requirement });
+  const done = await o.waitForRun(original.run.id);
+  assert.equal(done.run.state, 'succeeded', done.run.error);
+  assert.ok(prompts[2].includes(requirement) && prompts[2].includes(feedback));
+  assert.doesNotMatch(prompts[2], /Original plan/);
+  assert.equal(done.run.tokenSavings?.deltaResumes, 2);
+});
+
+test('an explicit question takes one Commander call and measures less input than the full harness', async t => {
+  const root = project(t);
+  const costs = { chat: 0, build: 0 };
+  const calls = { chat: 0, build: 0 };
+  const intent = 'Explain how the queue handles jobs submitted while another job is running.';
+  await using o = await DrongoOrchestrator.open(root, { ...workflowFixture(t, root), executor: async i => {
+    const mode = i.run.mode === 'chat' ? 'chat' : 'build';
+    costs[mode] += estimateTokens(i.prompt.length + (i.instructions?.length ?? 0));
+    calls[mode]++;
+    return { ok: true, text: i.role === 'verifier' ? '{"decision":"PASS","summary":"Answered"}' :
+      mode === 'chat' ? 'Jobs wait in submission order.' : 'Inspect the queue and explain the ordering.' };
+  } });
+  for (const mode of ['build', 'chat'] as const) {
+    const s = await o.dispatch({ intent, mode, tokenProfile: mode === 'build' ? 'max' : 'balanced', dryRun: true, autoApprove: true });
+    assert.equal(s.run.state, 'succeeded', s.run.error);
+  }
+  assert.deepEqual(calls, { build: 3, chat: 1 });
+  assert.ok(costs.chat < costs.build * 0.6);
+  t.diagnostic('Q&A estimated input tokens, full harness ' + costs.build + ', chat ' + costs.chat + ', reduction ' +
+    ((1 - costs.chat / costs.build) * 100).toFixed(1) + '%');
 });

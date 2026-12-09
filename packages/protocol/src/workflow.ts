@@ -51,6 +51,19 @@ export type AttemptOutcome =
 
 export type VerdictDecision = 'PASS' | 'REJECT';
 
+export type RunMode = 'auto' | 'chat' | 'build';
+export type TokenProfile = 'eco' | 'balanced' | 'max';
+export type TaskComplexity = 'trivial' | 'standard' | 'complex';
+
+export interface TokenSavingsBreakdown {
+  savedInputTokens: number;
+  skippedVerifierCalls: number;
+  skippedWorkerCalls: number;
+  deltaResumes: number;
+  distilledDiffChars: number;
+  compactedHistoryChars: number;
+}
+
 export interface AcceptanceCriterion {
   id: string;
   description: string;
@@ -80,6 +93,10 @@ export interface Ticket {
 }
 
 export interface Run {
+  mode?: RunMode;
+  tokenProfile?: TokenProfile;
+  contextFiles?: string[];
+  tokenSavings?: TokenSavingsBreakdown;
   id: string;
   ticketId: string;
   title: string;

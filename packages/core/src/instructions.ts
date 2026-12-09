@@ -148,7 +148,7 @@ export class InstructionEngine {
       allowedPaths: mandate.allowedPaths,
       forbiddenPaths: mandate.forbiddenPaths
     }, conflicts, 'Runtime Mandate');
-    const effectivePrompt = [...layers.filter(l => l.content).map(l => '## ' + l.label + '\n' + l.content), 'Effective permissions: ' + JSON.stringify(p)].join('\n\n');
+    const effectivePrompt = [...layers.filter(l => l.content.trim()).map(l => '## ' + l.label + '\n' + l.content), 'Effective permissions: ' + JSON.stringify(p)].join('\n\n');
     if (profile.adapter === 'claude' && effectivePrompt.length > claudePromptArgLimit) {
       for (const layer of layers) layer.injectionMode = 'stdin';
     }

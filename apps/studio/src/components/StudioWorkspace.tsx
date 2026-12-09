@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isActiveRun } from '@drongo/protocol';
 import type {
   BossChatMessage,
@@ -6,13 +6,19 @@ import type {
   DeliverySummary,
   QuotaWindow,
   RunDetailSnapshot,
+  RunMode,
   Step,
+  TokenProfile,
   UsageSummary,
 } from '@drongo/protocol';
 import {
   ArrowUp,
+  AtSign,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
+  FileCode2,
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
@@ -23,10 +29,13 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  Users,
   Workflow,
+  X,
   XCircle,
+  Zap,
 } from 'lucide-react';
-import type { MessageKey } from '../i18n';
+import { fmtTokens, type MessageKey } from '../i18n';
 import { ClarificationCard } from './ClarificationCard';
 import { LiveProcessCard, StepTraceEntries } from './LiveProcessCard';
 import { MarkdownContent } from './MarkdownContent';
@@ -45,7 +54,14 @@ interface StudioWorkspaceProps {
   autoApprovePlan: boolean;
   onToggleAutoApprove: (next: boolean) => void;
   onOpenUsageDrawer: () => void;
-  onSubmitIntent: (intent: string) => Promise<boolean>;
+  runMode: RunMode;
+  tokenProfile: TokenProfile;
+  onChangeRunMode: (mode: RunMode) => void;
+  onChangeTokenProfile: (profile: TokenProfile) => void;
+  onSearchFiles: (query: string) => Promise<string[]>;
+  onOpenTeamDrawer: () => void;
+  leadAgentName?: string;
+  onSubmitIntent: (intent: string, opts: { mode: RunMode; tokenProfile: TokenProfile; contextFiles: string[] }) => Promise<boolean>;
   onEditLastPrompt?: (runId: string, prompt: string) => Promise<boolean>;
   onApproveRun: (runId: string) => Promise<void>;
   onCancelRun: (runId: string) => Promise<void>;
@@ -85,11 +101,24 @@ function dotClass(state: Step['state']) {
   return '';
 }
 
-function fmtTokens(n?: number): string {
-  if (!n) return '0';
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
-  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
-  return String(n);
+function CopyReply({ content, t }: { content: string; t: StudioWorkspaceProps['t'] }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <button className="msg-copy-btn" title={t(copied ? 'copied' : 'copyCmd')} onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(content);
+        setCopied(true);
+      } catch { /* Clipboard access can be disabled by the browser. */ }
+    }}>
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {t(copied ? 'copied' : 'copyCmd')}
+    </button>
+  );
 }
 
 function renderDiff(diff: string) {
@@ -196,6 +225,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   autoApprovePlan,
   onToggleAutoApprove,
   onOpenUsageDrawer,
+  runMode,
+  tokenProfile,
+  onChangeRunMode,
+  onChangeTokenProfile,
+  onSearchFiles,
+  onOpenTeamDrawer,
+  leadAgentName,
   onSubmitIntent,
   onEditLastPrompt,
   onApproveRun,
@@ -209,6 +245,49 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const [draft, setDraft] = useState('');
   const [edit, setEdit] = useState<string | null>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const [pinnedFiles, setPinnedFiles] = useState<string[]>([]);
+  const [filePickerOpen, setFilePickerOpen] = useState<'button' | 'mention' | null>(null);
+  const [fileQuery, setFileQuery] = useState('');
+  const [fileOptions, setFileOptions] = useState<string[] | null>(null);
+  const [fileActiveIdx, setFileActiveIdx] = useState(0);
+  const activeOption = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!filePickerOpen) return;
+    let current = true;
+    setFileOptions(null);
+    setFileActiveIdx(0);
+    const timer = setTimeout(() => {
+      void onSearchFiles(fileQuery).then(files => {
+        if (current) setFileOptions(files.filter(file => !pinnedFiles.includes(file)));
+      }).catch(() => { if (current) setFileOptions([]); });
+    }, 120);
+    return () => { current = false; clearTimeout(timer); };
+  }, [filePickerOpen, fileQuery, onSearchFiles, pinnedFiles]);
+  useEffect(() => {
+    activeOption.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [fileActiveIdx, fileOptions]);
+  const pickFile = (file: string) => {
+    if (!pinnedFiles.includes(file) && pinnedFiles.length < 12) setPinnedFiles([...pinnedFiles, file]);
+    if (filePickerOpen === 'mention') setDraft(value => value.replace(/@\S*$/, ''));
+    setFilePickerOpen(null);
+    composer.current?.focus();
+  };
+  const pickerKey = (e: React.KeyboardEvent) => {
+    if (!filePickerOpen || e.nativeEvent.isComposing) return false;
+    const count = fileOptions?.length ?? 0;
+    if (e.key === 'Escape') {
+      setFilePickerOpen(null);
+      composer.current?.focus();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (count) setFileActiveIdx(i => (i + (e.key === 'ArrowDown' ? 1 : -1) + count) % count);
+    } else if (e.key === 'Enter') {
+      const file = fileOptions?.[fileActiveIdx];
+      if (file) pickFile(file);
+    } else return false;
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+  };
   const editor = useRef<HTMLTextAreaElement>(null);
   const lastUser = onEditLastPrompt && [...messages].reverse().find(m => m.role === 'user');
   const failedRun = activeRun?.run.state === 'failed' ? activeRun : undefined;
@@ -286,8 +365,14 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
   const handleSend = async () => {
     const trimmed = draft.trim();
     if (!trimmed || busy || isInFlight) return;
-    if (await onSubmitIntent(trimmed)) setDraft('');
+    if (await onSubmitIntent(trimmed, { mode: runMode, tokenProfile, contextFiles: pinnedFiles })) {
+      setDraft('');
+      setPinnedFiles([]);
+      setFilePickerOpen(null);
+    }
   };
+  const savings = activeRun?.run.tokenSavings;
+  const skipped = (savings?.skippedWorkerCalls ?? 0) + (savings?.skippedVerifierCalls ?? 0);
 
   return (
     <div className={`workspace-split ${inspectorOpen ? '' : 'inspector-hidden'}`}>
@@ -381,6 +466,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                           minute: '2-digit',
                         })}
                       </span>
+                      {msg.role === 'commander' && <CopyReply content={msg.content} t={t} />}
                     </div>
 
                     {msg.id === lastUser?.id && edit !== null ? (
@@ -496,6 +582,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                           minute: '2-digit',
                         })}
                       </span>
+                      {msg.role === 'commander' && <CopyReply content={msg.content} t={t} />}
                     </div>
                     <div className="msg-assistant-body">
                       <MarkdownContent content={msg.content} />
@@ -531,15 +618,57 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               busy={busy} onClarify={body => void onClarifyRun(activeRun.run.id, body)}
               onStop={() => void onCancelRun(activeRun.run.id)} t={t} />
           )}
-          <div className="composer-box">
+          <div className="composer-box" onBlur={e => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setFilePickerOpen(null);
+          }}>
+            {filePickerOpen && (
+              <div className="file-picker-popover">
+                {filePickerOpen === 'button' && (
+                  <input autoFocus aria-label={t('searchFiles')} placeholder={t('searchFiles')} value={fileQuery}
+                    role="combobox" aria-expanded="true" aria-controls="composer-files" aria-autocomplete="list"
+                    aria-activedescendant={fileOptions?.length ? 'file-option-' + fileActiveIdx : undefined}
+                    onChange={e => setFileQuery(e.target.value)} onKeyDown={pickerKey} />
+                )}
+                <div id="composer-files" role="listbox" aria-label={t('pinFiles')}>
+                  {fileOptions?.map((file, i) => (
+                    <button key={file} id={'file-option-' + i} role="option" aria-selected={fileActiveIdx === i}
+                      ref={i === fileActiveIdx ? activeOption : undefined} tabIndex={-1}
+                      onMouseDown={e => e.preventDefault()} onClick={() => pickFile(file)}>
+                      <FileCode2 size={13} /><span>{file}</span>
+                    </button>
+                  ))}
+                </div>
+                {!fileOptions?.length && <div className="file-picker-status" role="status">
+                  {t(fileOptions ? 'noMatchingFiles' : 'searchingFiles')}
+                </div>}
+              </div>
+            )}
+            {pinnedFiles.length > 0 && <div className="pinned-files-bar" aria-label={t('pinnedFiles')}>
+              {pinnedFiles.map(file => (
+                <button key={file} className="pinned-file-chip" title={t('unpinFile', { file })}
+                  aria-label={t('unpinFile', { file })} onClick={() => setPinnedFiles(pinnedFiles.filter(f => f !== file))}>
+                  <FileCode2 size={12} /><span>{file}</span><X size={11} />
+                </button>
+              ))}
+            </div>}
             <textarea
               ref={composer}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              aria-controls={filePickerOpen === 'mention' ? 'composer-files' : undefined}
+              aria-activedescendant={filePickerOpen === 'mention' && fileOptions?.length ? 'file-option-' + fileActiveIdx : undefined}
+              onChange={e => {
+                const value = e.target.value;
+                setDraft(value);
+                const mention = /(?:^|\s)@(\S*)$/.exec(value);
+                if (mention && pinnedFiles.length < 12 && e.target.selectionEnd === value.length) {
+                  setFileQuery(mention[1]);
+                  setFilePickerOpen('mention');
+                } else setFilePickerOpen(null);
+              }}
               readOnly={busy || isInFlight}
               placeholder={t(isInFlight ? 'composerRunning' : activeRun ? 'composerFollowUp' : 'composerPlaceholder')}
               onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return;
+                if (e.nativeEvent.isComposing || pickerKey(e)) return;
                 if (e.key === 'ArrowUp' && draft === '' && lastUser && !busy) {
                   e.preventDefault();
                   openEditor();
@@ -551,25 +680,35 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
               }}
             />
             <div className="composer-bar">
-              <label
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  fontSize: 12,
-                  color: 'var(--ink-muted)',
-                  cursor: 'pointer',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={autoApprovePlan}
-                  onChange={(e) => onToggleAutoApprove(e.target.checked)}
-                />
-                {t('autoApprove')}
-              </label>
+              <div className="composer-controls">
+                <div className="mode-pill" role="group" aria-label={t('runMode')}>
+                  {(['auto', 'chat', 'build'] as const).map(mode => (
+                    <button key={mode} aria-pressed={mode === runMode} title={t(`hint_${mode}`)}
+                      onClick={() => onChangeRunMode(mode)}>{t(`mode_${mode}`)}</button>
+                  ))}
+                </div>
+                <div className="mode-pill" role="group" aria-label={t('tokenProfile')}>
+                  {(['eco', 'balanced', 'max'] as const).map(profile => (
+                    <button key={profile} aria-pressed={profile === tokenProfile} title={t(`hint_${profile}`)}
+                      onClick={() => onChangeTokenProfile(profile)}>{t(`profile_${profile}`)}</button>
+                  ))}
+                </div>
+                <button className="btn btn-ghost btn-xs" aria-label={t('pinFiles')} title={t('pinFiles')}
+                  aria-haspopup="listbox" aria-expanded={!!filePickerOpen} disabled={pinnedFiles.length >= 12 || busy || isInFlight}
+                  onClick={() => {
+                    if (filePickerOpen) setFilePickerOpen(null);
+                    else { setFileQuery(''); setFilePickerOpen('button'); }
+                  }}><AtSign size={14} /></button>
+                {runMode !== 'chat' && <label className="composer-auto-approve">
+                  <input type="checkbox" checked={autoApprovePlan} onChange={e => onToggleAutoApprove(e.target.checked)} />
+                  {t('autoApprove')}
+                </label>}
+              </div>
 
               <div className="composer-actions">
+                <button className="btn btn-ghost btn-xs lead-agent-chip" title={t('openTeam')} onClick={onOpenTeamDrawer}>
+                  <Users size={12} /><span>{leadAgentName ? t('leadAgent', { name: leadAgentName }) : t('hudAgents')}</span>
+                </button>
                 {activeRun && <button className="btn btn-ghost btn-xs" onClick={onNewSession}>
                   <Plus size={13} />{t('newSession')}
                 </button>}
@@ -618,6 +757,21 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
           </div>
 
           <div className="aux-body">
+            {savings && (savings.savedInputTokens > 0 || skipped > 0) && (
+              <button className="savings-pill" onClick={onOpenUsageDrawer}
+                title={t('savingsBreakdown', { workers: savings.skippedWorkerCalls, verifiers: savings.skippedVerifierCalls,
+                  diff: savings.distilledDiffChars, history: savings.compactedHistoryChars, resumes: savings.deltaResumes })}>
+                <Zap size={12} />{savings.savedInputTokens > 0
+                  ? t('savedTokens', { tokens: fmtTokens(savings.savedInputTokens) })
+                  : t('skippedCalls', { count: skipped })}
+              </button>
+            )}
+            {!!activeRun?.run.contextFiles?.length && <div className="pinned-files-bar run-context-files">
+              <span>{t('pinnedFiles')}</span>
+              {activeRun.run.contextFiles.map(file => (
+                <span key={file} className="pinned-file-chip" title={file}><FileCode2 size={12} /><span>{file}</span></span>
+              ))}
+            </div>}
             {/* Compact Inline Usage & Quota Card (only when user docks Usage in Inspector) */}
             {showUsageInInspector && (
               <div

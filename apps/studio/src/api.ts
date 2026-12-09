@@ -46,6 +46,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const studioApi = {
   bootstrap: () => request<BootstrapResponse>('/api/bootstrap'),
+  listFiles: (q = '') => request<string[]>('/api/files' + (q ? '?q=' + encodeURIComponent(q) : '')),
   savePreferences: (prefs: UiPreferences) =>
     request<UiPreferences>('/api/preferences', {
       method: 'PUT',

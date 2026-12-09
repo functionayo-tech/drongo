@@ -1,6 +1,6 @@
 {
   "name": "drongo",
-  "version": "0.2.14",
+  "version": "0.3.0",
   "type": "module",
   "bin": {
     "drongo": "./dist/bin.js"
