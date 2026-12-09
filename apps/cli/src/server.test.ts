@@ -56,7 +56,7 @@ test('Studio HTTP API, CSRF, Host, SPA and SSE replay/live events', async t => {
   });
   assert.equal(badHost, 403);
   const boot = (await (await get('/api/bootstrap')).json()) as BootstrapResponse;
-  assert.equal(boot.projectRoot, realpathSync(root));
+  assert.equal(boot.projectRoot, realpathSync.native(root));
   assert.ok(boot.csrfToken.length >= 32);
   const headers = {
     'x-drongo-csrf': boot.csrfToken,
