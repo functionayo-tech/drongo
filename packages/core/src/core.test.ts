@@ -778,3 +778,99 @@ test('default executor applies an HTTP worker diff and meters all three roles', 
   assert.equal(o.getUsageSummary().totalCostUsd, 0.003);
   assert.equal(readFileSync(join(root, 'answer.txt'), 'utf8'), 'before\n');
 });
+
+test('Commander hybrid Markdown + drongo-clarification and prose-table fallback both pause cleanly with options', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'drongo-clarify-hybrid-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'a.txt'), 'init\n');
+  const gate = { id: 'ok', command: process.execPath, args: ['-e', 'process.exit(0)'] };
+
+  // 1. Hybrid Markdown table + fenced drongo-clarification JSON block
+  let workerCalled = 0;
+  await using o1 = await DrongoOrchestrator.open(root, {
+    doctor,
+    globalDir: join(root, 'g1'),
+    gates: [gate],
+    executor: async i => {
+      if (i.role === 'worker') {
+        workerCalled++;
+        return { ok: true, text: 'done' };
+      }
+      return {
+        ok: true,
+        text: [
+          '## 推荐方向对比',
+          '',
+          '| 方案 | 特点 |',
+          '| :--- | :--- |',
+          '| **1. 方案 A** | 轻量快速 |',
+          '| **2. 方案 B** | 功能全面 |',
+          '',
+          '```drongo-clarification',
+          JSON.stringify({
+            status: 'needs_clarification',
+            summary: '请先选定实现方向',
+            questions: [{
+              id: 'dir',
+              header: '方向',
+              question: '你想优先落地哪一个方案？',
+              options: [
+                { id: 'a', label: '方案 A', description: '轻量快速', recommended: true },
+                { id: 'b', label: '方案 B', description: '功能全面' }
+              ],
+              allowCustom: true
+            }]
+          }),
+          '```'
+        ].join('\n')
+      };
+    }
+  });
+  const r1 = o1.createRun({ intent: '推荐两个方案给我选', autoApprove: true }).run.id;
+  const paused1 = await o1.waitForRun(r1);
+  assert.equal(paused1.run.state, 'paused');
+  assert.equal(workerCalled, 0, 'Worker must not run before clarification');
+  assert.equal(paused1.pendingClarification?.questions.length, 1);
+  assert.equal(paused1.pendingClarification?.questions[0].options.length, 2);
+  const commanderProse1 = paused1.messages.find(m => m.role === 'commander')?.content ?? '';
+  assert.match(commanderProse1, /推荐方向对比/);
+  assert.doesNotMatch(commanderProse1, /drongo-clarification/, 'Raw JSON block must be stripped from chat prose');
+
+  // 2. Prose-only GFM table with <br> cells + closing Chinese choice question (fallback extraction)
+  await using o2 = await DrongoOrchestrator.open(root, {
+    doctor,
+    globalDir: join(root, 'g2'),
+    gates: [gate],
+    executor: async i => {
+      if (i.role === 'worker') {
+        workerCalled++;
+        return { ok: true, text: 'done' };
+      }
+      return {
+        ok: true,
+        text: [
+          '## 一、结合你口味的 4 个私服推荐',
+          '',
+          '| 推荐项目 | 特点 |',
+          '| :--- | :--- |',
+          '| **1. 冒险岛怀旧私服**<br>*(Cosmic / HeavenMS)* | 2D 横版刷图 |',
+          '| **2. 仙境传说 RO**<br>*(rAthena)* | 极致刷宝 |',
+          '| **3. 魔兽世界单人爽刷服**<br>*(AzerothCore)* | 副本开荒 |',
+          '| **4. 国风武侠 H5 页游私服**<br>*(Java / Node.js)* | 浏览器直连 |',
+          '',
+          '你想先从哪一个方向开始落地？'
+        ].join('\n')
+      };
+    }
+  });
+  const r2 = o2.createRun({ intent: '推荐几个私服方向', autoApprove: true }).run.id;
+  const paused2 = await o2.waitForRun(r2);
+  assert.equal(paused2.run.state, 'paused');
+  assert.equal(workerCalled, 0);
+  assert.deepEqual(
+    paused2.pendingClarification?.questions[0].options.map(o => o.label),
+    ['冒险岛怀旧私服', '仙境传说 RO', '魔兽世界单人爽刷服', '国风武侠 H5 页游私服']
+  );
+  assert.equal(paused2.pendingClarification?.questions[0].options[0].description, 'Cosmic / HeavenMS');
+  assert.match(paused2.messages.find(m => m.role === 'commander')?.content ?? '', /冒险岛怀旧私服/);
+});

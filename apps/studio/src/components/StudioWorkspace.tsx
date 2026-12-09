@@ -29,6 +29,7 @@ import {
 import type { MessageKey } from '../i18n';
 import { ClarificationCard } from './ClarificationCard';
 import { LiveProcessCard, StepTraceEntries } from './LiveProcessCard';
+import { MarkdownContent } from './MarkdownContent';
 import { WorkflowGraph } from './WorkflowGraph';
 import { buildRunTrace } from '../runTrace';
 
@@ -405,7 +406,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                       <div className="msg-user-pill">{msg.content}</div>
                     ) : (
                       <div className="msg-assistant-body">
-                        {msg.content}
+                        <MarkdownContent content={msg.content} />
                         {msg.deliverySummary && activeRun && (
                           <DeliverySheet
                             delivery={msg.deliverySummary}
@@ -497,7 +498,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                       </span>
                     </div>
                     <div className="msg-assistant-body">
-                      {msg.content}
+                      <MarkdownContent content={msg.content} />
                       {msg.deliverySummary && activeRun && (
                         <DeliverySheet
                           delivery={msg.deliverySummary}

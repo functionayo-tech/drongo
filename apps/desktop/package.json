@@ -1,6 +1,6 @@
 {
   "name": "@drongo/desktop",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "private": true,
   "description": "Drongo Native Desktop App (Multi-Agent Coding Studio)",
   "author": "Drongo Contributors",

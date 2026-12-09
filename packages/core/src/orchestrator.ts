@@ -29,36 +29,133 @@ export interface OrchestratorOptions {
 }
 const now = () => new Date().toISOString();
 const inFlight: Run['state'][] = ['queued', 'planning', 'executing', 'verifying', 'integrating'];
-function parseClarification(text: string): { summary?: string; questions: ClarificationQuestion[] } | undefined {
-  const fenced = text.match(/(?:`{3}|~~~)(?:json)?\s*\n([\s\S]*?)\n(?:`{3}|~~~)/i);
-  let body;
-  const candidates = [fenced?.[1], unquote(text)];
-  const start = text.indexOf('{'), end = text.lastIndexOf('}');
-  if (start !== -1 && end > start) candidates.push(text.slice(start, end + 1));
-  for (const raw of candidates) {
-    if (!raw) continue;
-    try { body = JSON.parse(raw); break; } catch { /* try next */ }
-  }
-  if (body?.status !== 'needs_clarification' || !Array.isArray(body.questions)) return;
+interface ParsedClarification {
+  prose?: string;
+  summary?: string;
+  questions: ClarificationQuestion[];
+}
+function normalizeClarificationPayload(body: unknown): { summary?: string; questions: ClarificationQuestion[] } | undefined {
+  const obj = body && typeof body === 'object' ? body as Record<string, unknown> : undefined;
+  if (obj?.status !== 'needs_clarification' || !Array.isArray(obj.questions)) return;
   const clean = (value: unknown) => typeof value === 'string' ? value.trim() || undefined : undefined;
   const questions: ClarificationQuestion[] = [];
-  for (const [i, q] of body.questions.entries()) {
+  for (const [i, rawQ] of obj.questions.entries()) {
+    const q = rawQ && typeof rawQ === 'object' ? rawQ as Record<string, unknown> : undefined;
     const question = clean(q?.question);
-    if (!question || (q.options !== undefined && !Array.isArray(q.options))) continue;
-    const id = clean(q.id) ?? 'q' + (i + 1);
+    if (!question || (q?.options !== undefined && !Array.isArray(q.options))) continue;
+    const id = clean(q?.id) ?? 'q' + (i + 1);
     if (questions.some(previous => previous.id === id)) continue;
     const options: ClarificationQuestion['options'] = [];
-    for (const [j, option] of (q.options ?? []).entries()) {
+    for (const [j, rawOpt] of ((q?.options as unknown[]) ?? []).entries()) {
+      const option = rawOpt && typeof rawOpt === 'object' ? rawOpt as Record<string, unknown> : undefined;
       const label = clean(option?.label);
       const optionId = clean(option?.id) ?? 'o' + (j + 1);
       if (label && !options.some(previous => previous.id === optionId)) {
-        options.push({ id: optionId, label, description: clean(option.description), recommended: option.recommended === true });
+        options.push({ id: optionId, label, description: clean(option?.description), recommended: option?.recommended === true });
       }
     }
-    const allowCustom = q.allowCustom !== false;
-    if (options.length || allowCustom) questions.push({ id, question, header: clean(q.header), options, allowCustom });
+    const allowCustom = q?.allowCustom !== false;
+    if (options.length || allowCustom) questions.push({ id, question, header: clean(q?.header), options, allowCustom });
   }
-  if (questions.length) return { summary: clean(body.summary), questions };
+  if (questions.length) return { summary: clean(obj.summary), questions };
+}
+function parseClarification(text: string): ParsedClarification | undefined {
+  // 1. Scan all fenced code blocks (preferring the last valid needs_clarification block)
+  // so Commander can present a Markdown overview/table followed by a clarification block.
+  const fenceRe = /(?:`{3}|~~~)(?:drongo-clarification|json)?\s*\n([\s\S]*?)\n(?:`{3}|~~~)/gi;
+  const matches = [...text.matchAll(fenceRe)];
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const m = matches[i];
+    try {
+      const parsed = normalizeClarificationPayload(JSON.parse(m[1]));
+      if (parsed) {
+        const start = m.index ?? 0;
+        const prose = [text.slice(0, start).trim(), text.slice(start + m[0].length).trim()].filter(Boolean).join('\n\n') || undefined;
+        return { ...parsed, prose };
+      }
+    } catch { /* try next block */ }
+  }
+  // 2. Try bare JSON (whole response or trailing JSON object)
+  try {
+    const parsed = normalizeClarificationPayload(JSON.parse(unquote(text)));
+    if (parsed) return parsed;
+  } catch { /* fall through */ }
+  if (text.includes('"needs_clarification"')) {
+    const start = text.indexOf('{'), end = text.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        const parsed = normalizeClarificationPayload(JSON.parse(text.slice(start, end + 1)));
+        if (parsed) {
+          const prose = text.slice(0, start).trim() || undefined;
+          return { ...parsed, prose };
+        }
+      } catch { /* ignore */ }
+    }
+  }
+}
+function stripMarkdownInline(raw: string): string {
+  return raw
+    .replace(/\*\*|__|~~|\*/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+/**
+ * High-precision fallback: if an LLM presents a Markdown comparison table or numbered options
+ * and explicitly closes by asking the user to pick/confirm one, extract those options into a
+ * structured clarification prompt so the user still gets the interactive picker above the composer.
+ */
+function inferClarificationFromProse(text: string): ParsedClarification | undefined {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const nonEmpty = lines.map(l => l.trim()).filter(Boolean);
+  if (nonEmpty.length < 3) return;
+  const tail = nonEmpty.slice(-6);
+  const choiceCue = /(?:哪一个|哪款|哪种|哪项|哪个|选哪|优先|倾向|想先|确认|选择|告诉我|请问|更喜欢|想从哪|打算选|which option|which one|which direction|which approach|would you like|would you prefer|please confirm|let me know which|choose one|pick one)/i;
+  const questionLine = [...tail].reverse().find(l => /[?？]\s*$/.test(l) && choiceCue.test(l));
+  if (!questionLine) return;
+  const cleanQuestion = stripMarkdownInline(questionLine.replace(/^(?:[-*•>]\s*|\d+[.)]\s*)/, ''));
+  if (cleanQuestion.length < 4) return;
+
+  const options: ClarificationQuestion['options'] = [];
+  const pushOption = (rawLabel: string, rawDesc?: string) => {
+    const label = stripMarkdownInline(rawLabel).replace(/^(?:\d+[.、)）]\s*|[A-F][.、)）]\s*|选项\s*\d+[:：]?\s*)/i, '').trim();
+    const description = rawDesc ? stripMarkdownInline(rawDesc).replace(/^[（(]|[)）]$/g, '').trim() : undefined;
+    if (!label || label.length > 80 || options.some(o => o.label === label)) return;
+    options.push({ id: 'o' + (options.length + 1), label, description: description || undefined });
+  };
+
+  // Strategy A: GFM table first column (e.g. | **1. 冒险岛怀旧私服**<br>*(Cosmic)* | ... |)
+  for (let i = 0; i < lines.length - 2; i++) {
+    const sep = lines[i + 1].trim();
+    if (!lines[i].includes('|') || !/^\|?\s*:?-{2,}:?\s*\|/.test(sep)) continue;
+    let r = i + 2;
+    while (r < lines.length && lines[r].trim().includes('|')) {
+      const cells = lines[r].trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
+      const first = (cells[0] ?? '').trim();
+      if (first) {
+        const [head, ...rest] = first.split(/<br\s*\/?>/i);
+        pushOption(head, rest.join(' '));
+      }
+      r++;
+    }
+    if (options.length >= 2) break;
+    options.length = 0;
+  }
+
+  // Strategy B: Numbered/lettered bold option items (e.g. 1. **Option A** — desc)
+  if (options.length < 2) {
+    for (const line of lines) {
+      const m = line.trim().match(/^(?:(?:###?\s*)?(?:\d+[.、)）]|[A-F][.、)）]|选项\s*\d+[:：]?)\s+)\*\*([^*]{2,60})\*\*(?:[:：\-\s—–]+(.*))?$/i);
+      if (m) pushOption(m[1], m[2]?.slice(0, 120));
+    }
+  }
+
+  if (options.length < 2 || options.length > 6) return;
+  return {
+    prose: text.trim(),
+    questions: [{ id: 'q1', question: cleanQuestion, options, allowCustom: true }]
+  };
 }
 const simulated: AgentProfile = {
   id: 'dry-run', name: 'Dry run', adapter: 'codex', model: 'simulated',
@@ -490,20 +587,43 @@ export class DrongoOrchestrator {
   private async plan(id: string, intent: string, autoApprove: boolean | undefined, signal: AbortSignal, opts?: { skipClarification?: boolean }) {
     const ctx = this.store.context(id);
     const canClarify = !opts?.skipClarification && (ctx.clarificationHistory?.length ?? 0) < 6;
-    const prompt = [this.conversation(id, intent, ctx), 'Write a concise implementation plan for:\n' + intent,
-      canClarify && 'Only for genuine ambiguity or key decisions needing user confirmation, respond ONLY with JSON in this format: {"status":"needs_clarification","summary":"...","questions":[{"id":"q1","header":"...","question":"...","options":[{"id":"o1","label":"...","description":"...","recommended":true}],"allowCustom":true}]}',
-      'In all other cases, output the concise implementation plan directly.'].filter(Boolean).join('\n\n');
+    const prompt = [
+      this.conversation(id, intent, ctx),
+      canClarify
+        ? [
+            'You are the Commander planning a task before any worker edits code.',
+            'FIRST decide whether the user request has unresolved choices, multiple recommended directions, or missing key preferences that must be confirmed BEFORE dispatching workers:',
+            '- If confirmation is needed: you may optionally include a concise Markdown overview/comparison first, and you MUST end your reply with a fenced ```drongo-clarification JSON block (do NOT write an execution plan yet):',
+            '```drongo-clarification\n{"status":"needs_clarification","summary":"One-line summary","questions":[{"id":"q1","header":"Topic","question":"Clear question for the user?","options":[{"id":"o1","label":"Short option","description":"Brief rationale","recommended":true}],"allowCustom":true}]}\n```',
+            '- If the request is already concrete and actionable: output a concise Markdown implementation plan directly (no clarification block).',
+            'User request:\n' + intent,
+          ].join('\n\n')
+        : 'Write a concise Markdown implementation plan for:\n' + intent,
+    ].filter(Boolean).join('\n\n');
     const plan = await this.trees.inspect(ctx.work, ctx.work.baseSha, cwd => this.attempt(id, ctx, 'commander', cwd, prompt, [], signal));
     signal.throwIfAborted();
     if (!plan.result.ok) throw new Error(plan.result.text);
-    const clarification = canClarify && parseClarification(plan.result.text);
+    const clarification = canClarify ? (parseClarification(plan.result.text) ?? inferClarificationFromProse(plan.result.text)) : undefined;
     if (clarification) {
-      const pending = { ...clarification, id: randomUUID(), runId: id, createdAt: now() };
-      this.state(id, 'paused', {}, { from: ['planning'], session: ctx, update: context => {
+      const pending = {
+        id: randomUUID(),
+        runId: id,
+        summary: clarification.summary,
+        questions: clarification.questions,
+        createdAt: now(),
+      };
+      this.store.transaction(() => {
+        const current = this.store.get('runs', id);
+        const context = this.store.context(id);
+        if (current.state !== 'planning' || context.sessionStartEpoch !== ctx.sessionStartEpoch) throw new Error('Run superseded');
         context.pendingClarification = pending;
         context.pendingAutoApprove = autoApprove;
         context.ownerPid = undefined;
-      } });
+        this.store.setContext(id, context);
+        if (clarification.prose) this.chat(id, 'commander', clarification.prose);
+        this.transition(current, 'paused');
+      });
+      this.event(id, 'state.changed', { state: 'paused' });
       this.event(id, 'decision.requested', { clarificationId: pending.id, count: pending.questions.length, summary: pending.summary }, plan.attempt);
       return;
     }

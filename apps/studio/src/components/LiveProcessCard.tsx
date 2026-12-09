@@ -19,6 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { MessageKey } from '../i18n';
+import { MarkdownContent } from './MarkdownContent';
 import {
   formatDuration,
   isReadableStreamPreview,
@@ -124,7 +125,11 @@ function ThoughtDisclosure({
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         </span>
       </button>
-      {open && <div className="process-thinking-text">{cleaned}</div>}
+      {open && (
+        <div className="process-thinking-text">
+          <MarkdownContent content={cleaned} compact />
+        </div>
+      )}
     </div>
   );
 }
@@ -204,9 +209,9 @@ export const StepTraceEntries: React.FC<{
               className={`process-verdict-line ${entry.decision === 'PASS' ? 'pass' : 'fail'}`}
             >
               <ShieldCheck size={12} style={{ flexShrink: 0, marginTop: 2 }} />
-              <div style={{ minWidth: 0 }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <strong>{entry.decision}</strong>
-                {entry.summary ? ` — ${entry.summary}` : ''}
+                {entry.summary && <MarkdownContent content={entry.summary} compact />}
               </div>
             </div>
           );
@@ -221,7 +226,7 @@ export const StepTraceEntries: React.FC<{
 
       {stepActive && isReadableStreamPreview(trace.streamingText) && (
         <div className="process-stream-preview">
-          {trace.streamingText.trim().slice(-420)}
+          <MarkdownContent content={trace.streamingText.trim().slice(-600)} compact />
         </div>
       )}
     </div>

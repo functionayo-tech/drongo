@@ -5,6 +5,7 @@ import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
 import { createGoldenReplayFixture, type BootstrapResponse, type DiscoveredModels, type RunDetailSnapshot, type RunState } from '@drongo/protocol';
 import App from './App';
+import { MarkdownContent } from './components/MarkdownContent';
 import { buildRunTrace, mergeRunSnapshot } from './runTrace';
 
 function createBootstrapFixture(): BootstrapResponse {
@@ -882,4 +883,92 @@ test('follow-up uses the same run until New session explicitly starts a fresh co
   assert.deepEqual(requests[1], { path: '/api/runs', method: 'POST', body: { intent: 'Build a new project', autoApprove: false } });
   assert.equal(document.querySelector('.msg-user-pill')!.textContent, 'Build a new project');
   assert.equal(document.querySelectorAll('.task-row').length, 2);
+});
+
+test('MarkdownContent renders GFM tables with <br>, headings, bold, code blocks, and neutralizes XSS', async t => {
+  const dom = await installDomGlobals();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  let root: Root | undefined;
+  t.after(async () => {
+    if (root) await act(async () => { root!.unmount(); });
+    dom.cleanup();
+  });
+
+  const md = [
+    '## 一、推荐方向',
+    '',
+    '下面整理了 **4 个方向** 以及 `ARM64` 方案：',
+    '',
+    '---',
+    '',
+    '| 推荐项目 | 说明 |',
+    '| :--- | :--- |',
+    '| **1. 冒险岛怀旧私服**<br>*(Cosmic / HeavenMS)* | 2D 横版刷图 |',
+    '| **2. 仙境传说 RO** | [官网](https://example.com) / [bad](javascript:alert(1)) |',
+    '',
+    '```bash',
+    'npm run build',
+    '```',
+    '',
+    '<script>window.__xss = true</script>',
+  ].join('\n');
+
+  await act(async () => {
+    root = dom.createRoot(container);
+    root.render(React.createElement(MarkdownContent, { content: md }));
+  });
+
+  assert.equal(container.querySelector('h2')?.textContent, '一、推荐方向');
+  assert.ok(container.querySelector('hr'), 'Expected horizontal rule');
+  const table = container.querySelector('table.md-table');
+  assert.ok(table, 'Expected GFM table');
+  assert.equal(table.querySelectorAll('tbody tr').length, 2);
+  assert.ok(table.querySelector('tbody td strong')?.textContent?.includes('1. 冒险岛怀旧私服'));
+  assert.ok(table.querySelector('tbody td br'), 'Expected <br> inside GFM table cell');
+  assert.equal(container.querySelector('pre code')?.textContent, 'npm run build');
+  const links = [...container.querySelectorAll('a')];
+  assert.equal(links.length, 1, 'Unsafe javascript: link must not render as <a>');
+  assert.equal(links[0].getAttribute('href'), 'https://example.com');
+  assert.equal(container.querySelector('script'), null, 'Raw <script> must never be injected as HTML');
+  assert.match(container.textContent ?? '', /<script>window\.__xss = true<\/script>/);
+});
+
+test('Paused run with Commander Markdown overview renders formatted table AND floating ClarificationCard above composer', async t => {
+  const paused = sessionSnapshot('paused');
+  paused.messages = [
+    ...paused.messages,
+    {
+      id: 'm-overview',
+      runId: paused.run.id,
+      role: 'commander',
+      content: '## 推荐方向\n\n| 推荐项目 | 说明 |\n| :--- | :--- |\n| **1. 冒险岛** | 2D 横版 |\n| **2. RO** | 经典刷宝 |',
+      createdAt: '2026-12-09T01:00:02.000Z',
+    },
+  ];
+  paused.pendingClarification = {
+    id: 'clar-md-1',
+    runId: paused.run.id,
+    summary: '请选择 **首选方向**',
+    createdAt: '2026-12-09T01:00:02.000Z',
+    questions: [
+      {
+        id: 'q1',
+        header: '方向',
+        question: '你想先从哪一个方向开始？',
+        options: [
+          { id: 'o1', label: '冒险岛', description: '2D 横版', recommended: true },
+          { id: 'o2', label: 'RO', description: '经典刷宝' },
+        ],
+        allowCustom: true,
+      },
+    ],
+  };
+
+  await mountSession(t, paused, () => paused);
+  assert.ok(document.querySelector('.msg-assistant-body table.md-table'), 'Commander overview should render as formatted GFM table');
+  const card = document.querySelector('[data-testid="clarification-card"]');
+  assert.ok(card, 'Floating ClarificationCard must render above the composer');
+  assert.deepEqual([...card.querySelectorAll('.clarification-keycap')].map(el => el.textContent), ['1', '2']);
+  assert.ok(card.querySelector('.clarification-summary strong')?.textContent === '首选方向');
 });

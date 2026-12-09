@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { ClarificationAnswer, ClarifyRunRequest, PendingClarification } from '@drongo/protocol';
 import { MessageCircleQuestion, Square } from 'lucide-react';
 import type { MessageKey } from '../i18n';
+import { MarkdownContent } from './MarkdownContent';
 
 interface ClarificationCardProps {
   pending: PendingClarification;
@@ -43,27 +44,56 @@ export function ClarificationCard({ pending, busy, onClarify, onStop, t }: Clari
   };
 
   return (
-    <section className="clarification-card" aria-label={t('clarificationTitle')}>
+    <section
+      className="clarification-card"
+      aria-label={t('clarificationTitle')}
+      data-testid="clarification-card"
+    >
       <header className="clarification-heading">
         <MessageCircleQuestion size={16} />
         <strong>{t('clarificationTitle')}</strong>
         {count > 1 && <span className="badge mono">{index + 1} / {count}</span>}
       </header>
-      {pending.summary && <p className="clarification-summary">{pending.summary}</p>}
-      <div className="clarification-question" role="group" aria-labelledby="clarification-question"
+      {pending.summary && (
+        <div className="clarification-summary">
+          <MarkdownContent content={pending.summary} compact />
+        </div>
+      )}
+      <div
+        className="clarification-question"
+        role="group"
+        aria-labelledby="clarification-question"
         onKeyDown={e => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+          if (e.nativeEvent.isComposing || e.keyCode === 229 || busy) return;
+          const target = e.target as HTMLElement | null;
+          const isTyping = target?.tagName === 'INPUT' && (target as HTMLInputElement).type === 'text';
+          if (!isTyping && /^[1-9]$/.test(e.key)) {
+            const picked = question.options[Number(e.key) - 1];
+            if (picked) {
+              e.preventDefault();
+              updateAnswer({ optionId: picked.id });
+              return;
+            }
+          }
+          if (e.key === 'Enter') {
             e.preventDefault();
             advance();
           }
-        }}>
+        }}
+      >
         {question.header && <span className="badge">{question.header}</span>}
         <h3 id="clarification-question" ref={heading} tabIndex={-1}>{question.question}</h3>
-        {question.options.map(option => (
+        {question.options.map((option, optIdx) => (
           <label key={option.id} className="clarification-option">
-            <input type="radio" name={question.id} checked={answer.optionId === option.id}
-              disabled={busy} onChange={() => updateAnswer({ optionId: option.id })} />
-            <span>
+            <input
+              type="radio"
+              name={question.id}
+              checked={answer.optionId === option.id}
+              disabled={busy}
+              onChange={() => updateAnswer({ optionId: option.id })}
+            />
+            <span className="clarification-keycap mono">{optIdx + 1}</span>
+            <span className="clarification-option-body">
               <strong>{option.label}</strong>
               {option.description && <small>{option.description}</small>}
             </span>
@@ -71,9 +101,15 @@ export function ClarificationCard({ pending, busy, onClarify, onStop, t }: Clari
           </label>
         ))}
         {question.allowCustom !== false && (
-          <input className="input clarification-custom" value={answer.customText ?? ''} disabled={busy}
-            aria-label={t('customAnswer')} placeholder={t('customAnswer')}
-            onChange={e => updateAnswer({ customText: e.target.value })} />
+          <input
+            type="text"
+            className="input clarification-custom"
+            value={answer.customText ?? ''}
+            disabled={busy}
+            aria-label={t('customAnswer')}
+            placeholder={t('customAnswer')}
+            onChange={e => updateAnswer({ customText: e.target.value })}
+          />
         )}
       </div>
       {count > 1 && (
@@ -82,12 +118,34 @@ export function ClarificationCard({ pending, busy, onClarify, onStop, t }: Clari
         </div>
       )}
       <footer className="clarification-actions">
-        <button className="btn btn-ghost btn-xs" disabled={busy}
-          onClick={() => onClarify({ clarificationId: pending.id, answers: [], skip: true })}>{t('skipClarification')}</button>
-        <button className="btn btn-ghost btn-xs" onClick={onStop}><Square size={12} />{t('stopRun')}</button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-xs"
+          disabled={busy}
+          onClick={() => onClarify({ clarificationId: pending.id, answers: [], skip: true })}
+        >
+          {t('skipClarification')}
+        </button>
+        <button type="button" className="btn btn-ghost btn-xs" onClick={onStop}>
+          <Square size={12} />{t('stopRun')}
+        </button>
         <div className="composer-actions">
-          {index > 0 && <button className="btn btn-xs" disabled={busy} onClick={() => setIndex(index - 1)}>{t('previousQuestion')}</button>}
-          <button className="btn btn-cta btn-xs" disabled={busy || !answered} onClick={advance}>
+          {index > 0 && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={busy}
+              onClick={() => setIndex(index - 1)}
+            >
+              {t('previousQuestion')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-cta btn-xs"
+            disabled={busy || !answered}
+            onClick={advance}
+          >
             {t(last ? 'confirmClarification' : 'nextQuestion')}
           </button>
         </div>
