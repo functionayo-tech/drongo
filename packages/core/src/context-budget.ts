@@ -1,5 +1,5 @@
 import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { matchesGlob, relative } from 'node:path';
+import { isAbsolute, matchesGlob, relative } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { BossChatMessage, GateCommandResult, TaskComplexity } from '@drongo/protocol';
 import { checkedPath } from '@drongo/runtime';
@@ -90,12 +90,15 @@ export function compressGateResults(results: GateCommandResult[]) {
 export function projectFilePath(root: string, file: string, forbiddenPaths: string[]) {
   const parts = file.replaceAll('\\', '/').split('/');
   if (parts.some(p => !p || p === '.' || p === '..' || /[:\x00-\x1f]|[. ]$/.test(p) || /^(\.git|\.drongo)$/i.test(p))) return;
-  const full = checkedPath(root, ...parts);
-  const name = relative(root, realpathSync.native(full)).replaceAll('\\', '/');
+  const realRoot = realpathSync.native(root);
+  const full = checkedPath(realRoot, ...parts);
+  const realFull = realpathSync.native(full);
+  const name = relative(realRoot, realFull).replaceAll('\\', '/');
+  if (!name || name === '..' || name.startsWith('../') || isAbsolute(name)) return;
   const canonical = name.toLowerCase();
   if (/(?:^|\/)(?:\.git|\.drongo|\.env[^/]*)(?:\/|$)/.test(canonical) ||
       forbiddenPaths.some(p => matchesGlob(canonical, p.toLowerCase()))) return;
-  return { full, name };
+  return { full: realFull, name };
 }
 
 export function buildPinnedContext(root: string, files: string[], forbiddenPaths: string[], maxTotalChars = 24000) {
